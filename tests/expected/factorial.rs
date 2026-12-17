@@ -1,7 +1,7 @@
 fn factorial(n: i64) -> i64 {
     match n {
         0_i64 => 1_i64,
-        _ => n * factorial(n - 1_i64),
+        _ => (n * factorial((n - 1_i64))),
     }
 }
 

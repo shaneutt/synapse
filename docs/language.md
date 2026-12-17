@@ -59,7 +59,11 @@ function helper(Int x) -> Int
 
 Without `pub`, declarations are module-private. The entry
 point runs regardless of its visibility. Top-level value
-names must be unique within a module.
+names must be unique within a module. A named top-level value
+is initialized on first use. A cycle during initialization is a
+runtime error. The entry file's top-level `value _` expressions
+run in source order before `main`. Imported modules supply
+declarations and have no startup phase.
 
 ## Types
 
@@ -182,9 +186,11 @@ of the file.
 ```synapse
 import builtins
 
-value url = concat("https://example.com/", path)
-value body = http_get(url)
-value _ = print(body)
+function main(String path) -> Int
+  value url = concat("https://example.com/", path)
+  value body = http_get(url)
+  value _ = print(body)
+  returns 0
 ```
 
 ## Indentation

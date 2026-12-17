@@ -29,13 +29,13 @@ fn length(xs: List<i64>) -> i64 {
         List::Nil => 0_i64,
         List::Cons(_, rest) => {
             let rest = *rest;
-            1_i64 + length(rest)
+            (1_i64 + length(rest))
         },
     }
 }
 
 fn synapse_main() -> i64 {
-    length(List::Cons(1_i64, Box::new(List::Cons(2_i64, Box::new(List::Cons(3_i64, Box::new(List::Nil)))))))
+    length(List::Cons(1_i64, Box::new(List::Cons(2_i64, Box::new(List::Cons(3_i64, Box::new(<List<i64>>::Nil)))))))
 }
 
 fn main() {

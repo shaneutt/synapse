@@ -1,3 +1,5 @@
+use std::{borrow::Cow, collections::HashSet};
+
 use crate::{
     ast::{BinOp, Import, Pattern, Type},
     typed_ast::{
@@ -112,14 +114,75 @@ fn format_dep_entry(spec: &CrateSpec) -> String {
 /// assert!(rust.contains("fn f() -> i64"));
 /// ```
 ///
+/// The emitter handles owned values and literal patterns, including
+/// lists used only inside a function.
+///
+/// ```
+/// # use cortex::{compile_check, emitter::emit};
+/// let source = r#"value word = "a\b"
+/// function id(String x) -> String
+///   returns x
+/// function print(String x) -> Int
+///   value words = Cons(id(x), Cons(id(x), Nil))
+///   returns match words
+///     when Cons("a\b", Cons(second, Nil)) -> 1
+///     otherwise -> 0
+/// function main() -> Int
+///   returns print(word)
+/// "#;
+/// let rust = emit(&compile_check(source).unwrap());
+/// assert!(rust.contains("enum List"));
+/// assert!(rust.contains("x.clone()"));
+/// assert!(rust.contains("print(__synapse_value_word())"));
+/// assert!(rust.contains(r#".as_str() == "a\\b""#));
+/// assert!(rust.contains("matches!("));
+/// ```
+///
+/// Named values are initialized lazily. Top-level discards in an entry
+/// program run before its main function.
+///
+/// ```
+/// # use cortex::{compile_check, emitter::emit};
+/// let source = "import builtins\nvalue _ = print(\"start\")\nfunction main() -> Int\n  returns 7";
+/// let rust = emit(&compile_check(source).unwrap());
+/// assert!(rust.contains("__synapse_init_0();"));
+/// ```
+///
+/// Built-in helpers are included only when called. A failed HTTP
+/// subprocess cannot contribute a partial response.
+///
+/// ```
+/// # use cortex::{compile_check, emitter::emit};
+/// let source =
+///     "import builtins\nfunction type(String self) -> String\n  returns http_get(self)\n";
+/// let rust = emit(&compile_check(source).unwrap());
+/// assert!(rust.contains("output.status.success()"));
+/// assert!(!rust.contains("fn type("));
+/// assert!(
+///     compile_check("function type(String self) -> String\n  returns http_get(self)\n").is_err()
+/// );
+/// ```
+///
 /// [`TypedProgram`]: crate::typed_ast::TypedProgram
 pub fn emit(program: &TypedProgram) -> String {
-    let mut e = Emitter {
-        output: String::new(),
-        indent: 0,
-    };
-    e.emit_program(program);
-    e.output
+    Emitter::new(program).emit_program(program, Target::Standalone)
+}
+
+/// Emits a sibling module that shares the root program's list type.
+///
+/// Declare all sibling modules at the crate root before compiling.
+/// A sibling can use other modules but never emits a CLI wrapper.
+///
+/// ```
+/// # use cortex::{compile_check, emitter::emit_module};
+/// let typed = compile_check("pub function empty() -> List<Int>\n  returns Nil\n").unwrap();
+/// let rust = emit_module(&typed);
+/// assert!(rust.contains("use crate::List;"));
+/// assert!(!rust.contains("enum List"));
+/// assert!(!rust.contains("fn main()"));
+/// ```
+pub fn emit_module(program: &TypedProgram) -> String {
+    Emitter::new(program).emit_program(program, Target::Module)
 }
 
 /// Emits a [`TypedProgram`] with application-level `main()` that parses CLI args and env vars.
@@ -149,14 +212,29 @@ pub fn emit(program: &TypedProgram) -> String {
 /// assert!(rust.contains("--verbose"));
 /// ```
 ///
+/// Parser state is kept separate from user names. Defaults retain
+/// embedded backslashes.
+///
+/// ```
+/// # use cortex::{compile_check, emitter::{AppFlag, AppMeta, emit_with_application}};
+/// let app = AppMeta {
+///     flags: vec![AppFlag {
+///         long_name: "args".to_owned(),
+///         ty: Some("String".to_owned()),
+///         default: Some(r"a\b".to_owned()),
+///     }],
+///     ..AppMeta::default()
+/// };
+/// let main = compile_check("function main(String args) -> String\n  returns args\n").unwrap();
+/// let rust = emit_with_application(&main, &app);
+/// assert!(rust.contains(r#""a\\b".to_owned()"#));
+/// assert!(rust.contains("--args"));
+/// assert!(!rust.contains("let mut args: String"));
+/// ```
+///
 /// [`TypedProgram`]: crate::typed_ast::TypedProgram
 pub fn emit_with_application(program: &TypedProgram, app: &AppMeta) -> String {
-    let mut e = Emitter {
-        output: String::new(),
-        indent: 0,
-    };
-    e.emit_program_with_app(program, app);
-    e.output
+    Emitter::new(program).emit_program(program, Target::Application(app))
 }
 
 // ---------------------------------------------------------------------------
@@ -249,92 +327,219 @@ pub struct AppEnvVar {
 // Emitter
 // ---------------------------------------------------------------------------
 
+/// Determines where module declarations, shared types and wrappers belong.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// A standalone program with inferred argument parsing.
+    Standalone,
+    /// A program with explicit command-line and environment metadata.
+    Application(&'a AppMeta),
+    /// A sibling of the root module.
+    Module,
+}
+
+/// Features and ownership decisions collected before emitting a program.
+#[derive(Default)]
+struct Analysis {
+    /// Whether any signature or intermediate expression uses lists.
+    lists: bool,
+    /// Whether the program calls the HTTP helper.
+    http_get: bool,
+    /// Stack of owned reads in reverse evaluation order. A read needs a
+    /// clone only when the same binding is used later on its execution path.
+    clones: Vec<bool>,
+}
+
+impl Analysis {
+    /// Scan declarations backwards so emission can pop decisions in source order.
+    fn analyze(program: &TypedProgram) -> Self {
+        let mut analysis = Self::default();
+        let mut live = HashSet::new();
+        for declaration in program.declarations.iter().rev() {
+            live.clear();
+            match declaration {
+                TypedDeclaration::Value(v) => analysis.visit(&v.value, &mut live),
+                TypedDeclaration::Function(f) => {
+                    analysis.lists |= f.params.iter().any(|p| matches!(p.ty, Type::List(_)))
+                        || matches!(f.return_type, Type::List(_));
+                    for statement in f.body.iter().rev() {
+                        match statement {
+                            TypedStatement::Value(v) => {
+                                live.remove(v.name.as_str());
+                                analysis.visit(&v.value, &mut live);
+                            },
+                            TypedStatement::Returns(expr) => analysis.visit(expr, &mut live),
+                        }
+                    }
+                },
+            }
+        }
+        analysis
+    }
+
+    /// Merge alternatives only after analyzing each with its own live bindings.
+    fn visit<'a>(&mut self, expr: &'a TypedExpr, live: &mut HashSet<&'a str>) {
+        self.lists |= matches!(expr.ty, Type::List(_));
+        match &expr.kind {
+            TypedExprKind::Identifier(name) if matches!(expr.ty, Type::Str | Type::List(_)) => {
+                self.clones.push(!live.insert(name));
+            },
+            TypedExprKind::BinaryOp(left, _, right) | TypedExprKind::Cons(left, right) => {
+                self.visit(right, live);
+                self.visit(left, live);
+            },
+            TypedExprKind::Call(name, args) | TypedExprKind::QualifiedCall(_, name, args) => {
+                self.http_get |= name == "http_get"
+                    && !matches!(
+                        &expr.kind, TypedExprKind::QualifiedCall(module, _, _) if module != "builtins"
+                    );
+                for arg in args.iter().rev() {
+                    self.visit(arg, live);
+                }
+            },
+            TypedExprKind::Match(scrutinee, arms) => {
+                let mut before = HashSet::new();
+                for arm in arms.iter().rev() {
+                    let mut branch = live.clone();
+                    for_binding(&arm.pattern, &mut |name| {
+                        branch.remove(name);
+                    });
+                    self.visit(&arm.body, &mut branch);
+                    for_binding(&arm.pattern, &mut |name| {
+                        branch.remove(name);
+                    });
+                    before.extend(branch);
+                }
+                live.extend(before);
+                self.visit(scrutinee, live);
+            },
+            TypedExprKind::IntLit(_)
+            | TypedExprKind::BoolLit(_)
+            | TypedExprKind::StringLit(_)
+            | TypedExprKind::Identifier(_)
+            | TypedExprKind::QualifiedIdentifier(..)
+            | TypedExprKind::Nil => {},
+        }
+    }
+}
+
+/// Visits every identifier introduced by a pattern, including nested heads.
+fn for_binding<'a>(pattern: &'a Pattern, visit: &mut impl FnMut(&'a str)) {
+    match pattern {
+        Pattern::Identifier(name, _) => visit(name),
+        Pattern::Cons(head, tail, _) => {
+            for_binding(head, visit);
+            for_binding(tail, visit);
+        },
+        _ => {},
+    }
+}
+
 /// Walks the typed AST and produces formatted Rust source.
-struct Emitter {
+struct Emitter<'a> {
     /// Accumulated Rust source output.
     output: String,
     /// Current indentation level.
     indent: usize,
+    /// Features and last-use information for this source file.
+    analysis: Analysis,
+    /// Whether the source imports builtins.
+    builtins: bool,
+    /// Discarded initializers to run in source order in the entry wrapper.
+    initializers: usize,
+    /// Parameters, pattern bindings and local values shadowing top-level values.
+    locals: HashSet<&'a str>,
 }
 
-impl Emitter {
-    /// Emits a complete program with prelude and optional main wrapper.
-    fn emit_program(&mut self, program: &TypedProgram) {
-        self.emit_mod_declarations(program);
-        self.emit_prelude(program);
-        self.emit_builtins(program);
+impl<'a> Emitter<'a> {
+    /// Computes the file-specific information needed during emission.
+    fn new(program: &'a TypedProgram) -> Self {
+        Self {
+            output: String::new(),
+            indent: 0,
+            analysis: Analysis::analyze(program),
+            builtins: program.imports.contains(&Import::Builtins),
+            locals: HashSet::new(),
+            initializers: 0,
+        }
+    }
 
-        let mut main_params: Option<&[TypedParam]> = None;
+    /// Emits the shared prelude once at the root, followed by this file's declarations.
+    fn emit_program(mut self, program: &'a TypedProgram, target: Target<'_>) -> String {
+        if matches!(target, Target::Module) {
+            if self.analysis.lists {
+                self.line("use crate::List;");
+            }
+        } else {
+            self.emit_mod_declarations(program);
+            self.emit_prelude(program);
+        }
+        if self.builtins && self.analysis.http_get {
+            self.emit_http_get();
+        }
+
+        let mut main_params = None;
         for decl in &program.declarations {
+            self.locals.clear();
             match decl {
                 TypedDeclaration::Function(f) => {
                     if f.name == "main" {
-                        main_params = Some(&f.params);
+                        main_params = Some(f.params.as_slice());
                     }
                     self.emit_function(f);
-                    self.line("");
+                },
+                TypedDeclaration::Value(v) if v.name == "_" => {
+                    self.line(&format!("fn __synapse_init_{}() {{", self.initializers));
+                    self.initializers += 1;
+                    self.output.push_str("    let _ = ");
+                    self.emit_expr(&v.value);
+                    self.line(";");
+                    self.line("}");
                 },
                 TypedDeclaration::Value(v) => self.emit_top_value(v),
             }
+            self.line("");
         }
 
-        if let Some(params) = main_params {
-            self.emit_main_wrapper(params);
+        match target {
+            Target::Standalone => {
+                if let Some(params) = main_params {
+                    self.emit_main_wrapper(params);
+                }
+            },
+            Target::Application(app) => self.emit_app_main(app),
+            Target::Module => {},
         }
+        debug_assert!(self.analysis.clones.is_empty());
+        self.output
     }
 
-    /// Emits a program with an application-level `main()` for arg parsing.
-    fn emit_program_with_app(&mut self, program: &TypedProgram, app: &AppMeta) {
-        self.emit_mod_declarations(program);
-        self.emit_prelude(program);
-        self.emit_builtins(program);
-
-        for decl in &program.declarations {
-            match decl {
-                TypedDeclaration::Function(f) => {
-                    self.emit_function(f);
-                    self.line("");
-                },
-                TypedDeclaration::Value(v) => self.emit_top_value(v),
-            }
-        }
-
-        self.emit_app_main(program, app);
-    }
-
-    /// Emits `mod <name>;` declarations for Synapse modules and
-    /// `use <name>;` for Rust crate imports.
+    /// Declare siblings by their original filename even for escaped identifiers.
     fn emit_mod_declarations(&mut self, program: &TypedProgram) {
-        let mut emitted = false;
+        let mut declared = HashSet::new();
         for import in &program.imports {
             match import {
-                Import::SynapseModule(name) => {
-                    self.line(&format!("mod {name};"));
-                    emitted = true;
+                Import::SynapseModule(name) if declared.insert(name) => {
+                    let ident = rust_name(name);
+                    if ident != name.as_str() {
+                        self.line(&format!("#[path = {:?}]", format!("{name}.rs")));
+                    }
+                    self.line(&format!("mod {ident};"));
                 },
-                Import::RustCrate(name) => {
+                Import::RustCrate(name) if declared.insert(name) => {
                     self.line(&format!("use {name};"));
-                    emitted = true;
                 },
-                Import::Builtins => {},
+                _ => {},
             }
         }
-        if emitted {
+        if !declared.is_empty() {
             self.line("");
         }
     }
 
-    /// Emits the List enum and Display impl if any function uses list types.
+    /// Emits the list type and its display implementation at the crate root.
     fn emit_prelude(&mut self, program: &TypedProgram) {
-        let uses_lists = program.declarations.iter().any(|d| {
-            if let TypedDeclaration::Function(f) = d {
-                f.params.iter().any(|p| matches!(p.ty, Type::List(_))) || matches!(f.return_type, Type::List(_))
-            } else {
-                false
-            }
-        });
-
-        if uses_lists {
+        if self.analysis.lists || program.imports.iter().any(|i| matches!(i, Import::SynapseModule(_))) {
             self.line("#[derive(Debug, Clone, PartialEq)]");
             self.line("enum List<T> {");
             self.indent();
@@ -377,21 +582,14 @@ impl Emitter {
     }
 
     /// Emits a function definition.
-    fn emit_function(&mut self, func: &TypedFunction) {
-        let name = if func.name == "main" {
-            "synapse_main"
-        } else {
-            &func.name
-        };
-        let vis = if func.is_public && func.name != "main" {
-            "pub "
-        } else {
-            ""
-        };
+    fn emit_function(&mut self, func: &'a TypedFunction) {
+        let name = function_name(&func.name);
+        let vis = if func.is_public { "pub " } else { "" };
+        self.locals.extend(func.params.iter().map(|p| p.name.as_str()));
         let params: Vec<String> = func
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, type_to_rust(&p.ty)))
+            .map(|p| format!("{}: {}", binding_name(&p.name), type_to_rust(&p.ty)))
             .collect();
         let ret = type_to_rust(&func.return_type);
         self.line(&format!("{vis}fn {name}({}) -> {ret} {{", params.join(", ")));
@@ -406,44 +604,69 @@ impl Emitter {
         self.line("}");
     }
 
-    /// Emits a top-level value as a const (simple literals only).
-    fn emit_top_value(&mut self, decl: &TypedValueDecl) {
+    /// A getter gives runtime initializers a single evaluation and keeps
+    /// top-level names distinct from local bindings and functions.
+    fn emit_top_value(&mut self, decl: &'a TypedValueDecl) {
         let ty = type_to_rust(&decl.ty);
+        let vis = if decl.is_public { "pub " } else { "" };
+        self.line(&format!("{vis}fn __synapse_value_{}() -> {ty} {{", decl.name));
+        self.indent();
         self.push_indent();
-        self.output
-            .push_str(&format!("const {}: {ty} = ", decl.name.to_uppercase()));
+        self.output.push_str(&format!(
+            "static VALUE: std::sync::LazyLock<{ty}> = std::sync::LazyLock::new(|| "
+        ));
         self.emit_expr(&decl.value);
-        self.output.push_str(";\n");
+        self.output.push_str(");\n");
+        // Re-entering the same LazyLock from its initializer would block indefinitely.
+        self.line(
+            "std::thread_local! { static __ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }",
+        );
+        self.line("assert!(!__ACTIVE.replace(true), \"cyclic value initializer\");");
+        self.line("let __value = std::sync::LazyLock::force(&VALUE);");
+        self.line("__ACTIVE.set(false);");
+        self.line(match decl.ty {
+            Type::Int | Type::Bool => "*__value",
+            Type::Str | Type::List(_) => "__value.clone()",
+        });
+        self.dedent();
+        self.line("}");
     }
 
     /// Emits a statement. The last statement omits the semicolon (tail expression).
-    fn emit_statement(&mut self, stmt: &TypedStatement, is_last: bool) {
+    fn emit_statement(&mut self, stmt: &'a TypedStatement, is_last: bool) {
+        self.push_indent();
         match stmt {
             TypedStatement::Value(v) => {
-                self.push_indent();
-                self.output.push_str(&format!("let {} = ", v.name));
+                self.output.push_str(&format!("let {} = ", binding_name(&v.name)));
                 self.emit_expr(&v.value);
+                self.locals.insert(&v.name);
                 self.output.push_str(";\n");
             },
             TypedStatement::Returns(expr) => {
-                self.push_indent();
                 self.emit_expr(expr);
-                if is_last {
-                    self.output.push('\n');
-                } else {
-                    self.output.push_str(";\n");
-                }
+                self.output.push_str(if is_last { "\n" } else { ";\n" });
             },
         }
     }
 
     /// Emits an expression.
-    fn emit_expr(&mut self, expr: &TypedExpr) {
+    fn emit_expr(&mut self, expr: &'a TypedExpr) {
         match &expr.kind {
             TypedExprKind::IntLit(v) => self.output.push_str(&format!("{v}_i64")),
             TypedExprKind::BoolLit(v) => self.output.push_str(&format!("{v}")),
-            TypedExprKind::StringLit(s) => self.output.push_str(&format!("\"{s}\".to_owned()")),
-            TypedExprKind::Identifier(name) => self.output.push_str(name),
+            TypedExprKind::StringLit(s) => self.output.push_str(&format!("{s:?}.to_owned()")),
+            TypedExprKind::Identifier(name) => {
+                let clone = matches!(expr.ty, Type::Str | Type::List(_))
+                    && self.analysis.clones.pop().expect("analyzed owned read");
+                if self.locals.contains(name.as_str()) {
+                    self.output.push_str(&rust_name(name));
+                    if clone {
+                        self.output.push_str(".clone()");
+                    }
+                } else {
+                    self.output.push_str(&format!("__synapse_value_{name}()"));
+                }
+            },
             TypedExprKind::BinaryOp(left, op, right) => {
                 self.output.push('(');
                 self.emit_expr(left);
@@ -456,26 +679,32 @@ impl Emitter {
                 if module == "builtins" {
                     self.emit_call(name, args);
                 } else {
-                    self.output.push_str(&format!("{module}::{name}("));
-                    for (i, arg) in args.iter().enumerate() {
-                        if i > 0 {
-                            self.output.push_str(", ");
-                        }
-                        self.emit_expr(arg);
-                    }
-                    self.output.push(')');
+                    self.output
+                        .push_str(&format!("crate::{}::{}", rust_name(module), function_name(name)));
+                    self.emit_args(args);
                 }
             },
             TypedExprKind::QualifiedIdentifier(module, name) => {
-                self.output.push_str(&format!("{module}::{name}"));
+                self.output
+                    .push_str(&format!("crate::{}::__synapse_value_{name}()", rust_name(module)));
             },
             TypedExprKind::Match(scrutinee, arms) => {
                 self.output.push_str("match ");
                 self.emit_expr(scrutinee);
                 self.output.push_str(" {\n");
                 self.indent();
+                let mut guarded = false;
                 for arm in arms {
-                    self.emit_match_arm(arm);
+                    guarded |= self.emit_match_arm(arm);
+                }
+                // Rust cannot prove the exhaustiveness of structural tests
+                // performed inside guards (for example, a boxed Nil tail).
+                if guarded
+                    && !arms
+                        .iter()
+                        .any(|a| matches!(a.pattern, Pattern::Wildcard(_) | Pattern::Identifier(..)))
+                {
+                    self.line("_ => unreachable!(),");
                 }
                 self.dedent();
                 self.push_indent();
@@ -488,52 +717,53 @@ impl Emitter {
                 self.emit_expr(tail);
                 self.output.push_str("))");
             },
-            TypedExprKind::Nil => self.output.push_str("List::Nil"),
+            TypedExprKind::Nil => {
+                self.output.push_str(&format!("<{}>::Nil", type_to_rust(&expr.ty)));
+            },
         }
     }
 
-    /// Emits a match arm with pattern and body.
-    fn emit_match_arm(&mut self, arm: &TypedMatchArm) {
+    /// Emits an arm and returns whether it requires a Rust pattern guard.
+    fn emit_match_arm(&mut self, arm: &'a TypedMatchArm) -> bool {
+        let mut pattern = LoweredPattern::default();
+        let syntax = pattern.lower(&arm.pattern, &mut 0);
+        let mut locals = Vec::new();
+        for_binding(&arm.pattern, &mut |name| {
+            if self.locals.insert(name) {
+                locals.push(name);
+            }
+        });
         self.push_indent();
-        let box_vars = collect_box_vars(&arm.pattern);
-        self.emit_pattern(&arm.pattern);
+        self.output.push_str(&syntax);
+        self.output.push_str(&pattern.guard());
         self.output.push_str(" => ");
-
-        if box_vars.is_empty() {
+        if pattern.bindings.is_empty() {
             self.emit_expr(&arm.body);
             self.output.push_str(",\n");
         } else {
             self.output.push_str("{\n");
             self.indent();
-            for var in &box_vars {
-                self.push_indent();
-                self.output.push_str(&format!("let {var} = *{var};\n"));
+            for binding in &pattern.bindings {
+                self.line(binding);
             }
             self.push_indent();
             self.emit_expr(&arm.body);
             self.output.push('\n');
             self.dedent();
-            self.push_indent();
-            self.output.push_str("},\n");
+            self.line("},");
         }
+        for local in locals {
+            self.locals.remove(local);
+        }
+        !pattern.guards.is_empty()
     }
 
-    /// Emits a pattern.
-    fn emit_pattern(&mut self, pattern: &Pattern) {
-        match pattern {
-            Pattern::IntLit(v, _) => self.output.push_str(&format!("{v}_i64")),
-            Pattern::BoolLit(v, _) => self.output.push_str(&format!("{v}")),
-            Pattern::StringLit(s, _) => self.output.push_str(&format!("\"{s}\"")),
-            Pattern::Identifier(name, _) => self.output.push_str(name),
-            Pattern::Wildcard(_) => self.output.push('_'),
-            Pattern::Nil(_) => self.output.push_str("List::Nil"),
-            Pattern::Cons(head, tail, _) => {
-                self.output.push_str("List::Cons(");
-                self.emit_pattern(head);
-                self.output.push_str(", ");
-                self.emit_pattern(tail);
-                self.output.push(')');
-            },
+    /// Evaluate entry-level discards once before calling the user's main.
+    fn begin_main(&mut self) {
+        self.line("fn main() {");
+        self.indent();
+        for index in 0..self.initializers {
+            self.line(&format!("__synapse_init_{index}();"));
         }
     }
 
@@ -542,8 +772,7 @@ impl Emitter {
     /// When `params` is non-empty, generates CLI arg parsing that
     /// converts positional arguments to the declared parameter types.
     fn emit_main_wrapper(&mut self, params: &[TypedParam]) {
-        self.line("fn main() {");
-        self.indent();
+        self.begin_main();
 
         if params.is_empty() {
             self.line("let result = synapse_main();");
@@ -570,17 +799,22 @@ impl Emitter {
         self.dedent();
         self.line("}");
 
+        let mut call_args = Vec::with_capacity(params.len());
         for (i, param) in params.iter().enumerate() {
-            let name = &param.name;
+            let name = if param.name == "_" {
+                Cow::Owned(format!("__synapse_discard_{i}"))
+            } else {
+                argument_name(&param.name)
+            };
             let conversion = match &param.ty {
                 Type::Int => format!("args[{i}].parse::<i64>().expect(\"invalid integer\")"),
                 Type::Bool => format!("args[{i}].parse::<bool>().expect(\"invalid boolean\")"),
                 Type::Str | Type::List(_) => format!("args[{i}].clone()"),
             };
             self.line(&format!("let {name} = {conversion};"));
+            call_args.push(name);
         }
 
-        let call_args: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
         self.line(&format!("let result = synapse_main({});", call_args.join(", ")));
     }
 
@@ -590,9 +824,8 @@ impl Emitter {
 
     /// Emits a `main()` function that parses CLI args, reads env vars,
     /// and calls `synapse_main` with the parsed values.
-    fn emit_app_main(&mut self, _program: &TypedProgram, app: &AppMeta) {
-        self.line("fn main() {");
-        self.indent();
+    fn emit_app_main(&mut self, app: &AppMeta) {
+        self.begin_main();
 
         self.line("let args: Vec<String> = std::env::args().skip(1).collect();");
         self.line("");
@@ -623,17 +856,23 @@ impl Emitter {
         for flag in &app.flags {
             match &flag.ty {
                 None => {
-                    self.line(&format!("let mut {} = false;", flag.long_name));
+                    self.line(&format!("let mut {} = false;", argument_name(&flag.long_name)));
                 },
                 Some(ty) => {
                     let rust_ty = synapse_type_to_rust(ty);
                     match &flag.default {
                         Some(def) => {
                             let val = default_to_rust(ty, def);
-                            self.line(&format!("let mut {}: {rust_ty} = {val};", flag.long_name));
+                            self.line(&format!(
+                                "let mut {}: {rust_ty} = {val};",
+                                argument_name(&flag.long_name)
+                            ));
                         },
                         None => {
-                            self.line(&format!("let mut {}: Option<{rust_ty}> = None;", flag.long_name));
+                            self.line(&format!(
+                                "let mut {}: Option<{rust_ty}> = None;",
+                                argument_name(&flag.long_name)
+                            ));
                         },
                     }
                 },
@@ -652,7 +891,11 @@ impl Emitter {
         for flag in &app.flags {
             match &flag.ty {
                 None => {
-                    self.line(&format!("\"--{}\" => {} = true,", flag.long_name, flag.long_name));
+                    self.line(&format!(
+                        "\"--{}\" => {} = true,",
+                        flag.long_name,
+                        argument_name(&flag.long_name)
+                    ));
                 },
                 Some(ty) => {
                     self.line(&format!("\"--{}\" => {{", flag.long_name));
@@ -667,10 +910,10 @@ impl Emitter {
                     let parse = parse_expr_for_type(ty, "args[i].as_str()");
                     match &flag.default {
                         Some(_) => {
-                            self.line(&format!("{} = {parse};", flag.long_name));
+                            self.line(&format!("{} = {parse};", argument_name(&flag.long_name)));
                         },
                         None => {
-                            self.line(&format!("{} = Some({parse});", flag.long_name));
+                            self.line(&format!("{} = Some({parse});", argument_name(&flag.long_name)));
                         },
                     }
                     self.dedent();
@@ -712,7 +955,7 @@ impl Emitter {
         self.line("std::process::exit(1);");
         self.dedent();
         self.line("}");
-        self.line(&format!("let {verb} = positionals.remove(0);"));
+        self.line(&format!("let {} = positionals.remove(0);", argument_name(verb)));
         self.line("");
     }
 
@@ -726,7 +969,7 @@ impl Emitter {
             self.dedent();
             self.line("}");
             let parse = parse_expr_for_type(&pos.ty, &format!("positionals[{idx}].as_str()"));
-            self.line(&format!("let {} = {parse};", pos.binding));
+            self.line(&format!("let {} = {parse};", argument_name(&pos.binding)));
             self.line("");
         }
     }
@@ -735,7 +978,11 @@ impl Emitter {
     fn emit_required_flag_validation(&mut self, app: &AppMeta) {
         for flag in &app.flags {
             if flag.ty.is_some() && flag.default.is_none() {
-                self.line(&format!("let {} = match {} {{", flag.long_name, flag.long_name));
+                self.line(&format!(
+                    "let {} = match {} {{",
+                    argument_name(&flag.long_name),
+                    argument_name(&flag.long_name)
+                ));
                 self.indent();
                 self.line("Some(v) => v,");
                 self.line("None => {");
@@ -753,43 +1000,31 @@ impl Emitter {
     /// Emits environment variable reading.
     fn emit_env_vars(&mut self, app: &AppMeta) {
         for env in &app.env_vars {
-            match &env.default {
-                Some(def) => {
-                    let val = default_to_rust(&env.ty, def);
-                    self.line(&format!(
-                        "let {binding}_raw = std::env::var(\"{var}\").unwrap_or_else(|_| {val}.to_string());",
-                        binding = env.binding,
-                        var = env.var_name,
-                    ));
-                    if env.ty == "String" {
-                        self.line(&format!("let {} = {}_raw;", env.binding, env.binding));
-                    } else {
-                        let parse = parse_expr_for_type(&env.ty, &format!("{}_raw.as_str()", env.binding));
-                        self.line(&format!("let {} = {parse};", env.binding));
-                    }
-                },
-                None => {
-                    self.line(&format!(
-                        "let {binding}_raw = std::env::var(\"{var}\").unwrap_or_else(|_| {{",
-                        binding = env.binding,
-                        var = env.var_name,
-                    ));
-                    self.indent();
-                    self.line(&format!(
-                        "eprintln!(\"missing required environment variable: {}\");",
-                        env.var_name
-                    ));
-                    self.line("std::process::exit(1);");
-                    self.dedent();
-                    self.line("});");
-                    if env.ty == "String" {
-                        self.line(&format!("let {} = {}_raw;", env.binding, env.binding));
-                    } else {
-                        let parse = parse_expr_for_type(&env.ty, &format!("{}_raw.as_str()", env.binding));
-                        self.line(&format!("let {} = {parse};", env.binding));
-                    }
-                },
+            let var = &env.var_name;
+            self.line(&format!(
+                "let __synapse_raw = std::env::var({var:?}).unwrap_or_else(|_| {{"
+            ));
+            self.indent();
+            if let Some(def) = &env.default {
+                let val = default_to_rust(&env.ty, def);
+                if env.ty == "String" {
+                    self.line(&val);
+                } else {
+                    self.line(&format!("({val}).to_string()"));
+                }
+            } else {
+                let message = format!("missing required environment variable: {var}");
+                self.line(&format!("eprintln!({message:?});"));
+                self.line("std::process::exit(1);");
             }
+            self.dedent();
+            self.line("});");
+            let parse = if env.ty == "String" {
+                "__synapse_raw".to_owned()
+            } else {
+                parse_expr_for_type(&env.ty, "__synapse_raw.as_str()")
+            };
+            self.line(&format!("let {} = {parse};", argument_name(&env.binding)));
             self.line("");
         }
     }
@@ -801,16 +1036,16 @@ impl Emitter {
         let mut call_args = Vec::new();
 
         if let Some(ref verb) = app.verb {
-            call_args.push(verb.clone());
+            call_args.push(argument_name(verb));
         }
         for flag in &app.flags {
-            call_args.push(flag.long_name.clone());
+            call_args.push(argument_name(&flag.long_name));
         }
         for pos in &app.positionals {
-            call_args.push(pos.binding.clone());
+            call_args.push(argument_name(&pos.binding));
         }
         for env in &app.env_vars {
-            call_args.push(env.binding.clone());
+            call_args.push(argument_name(&env.binding));
         }
 
         let args_str = call_args.join(", ");
@@ -822,94 +1057,61 @@ impl Emitter {
     // Built-in Functions
     // ---------------------------------------------------------------------------
 
-    /// Emits Rust implementations for built-in functions used in the program.
-    fn emit_builtins(&mut self, program: &TypedProgram) {
-        let has_builtins = program.imports.iter().any(|i| matches!(i, Import::Builtins));
-        if !has_builtins {
-            return;
-        }
-        if self.uses_builtin(program, "http_get") {
-            self.line("fn __builtin_http_get(url: String) -> String {");
-            self.indent();
-            self.line("let output = std::process::Command::new(\"curl\")");
-            self.indent();
-            self.line(".args([\"-s\", &url])");
-            self.line(".output()");
-            self.line(".expect(\"failed to run curl\");");
-            self.dedent();
-            self.line("String::from_utf8(output.stdout).unwrap_or_default()");
-            self.dedent();
-            self.line("}");
-            self.line("");
-        }
+    /// Discard partial responses on failed requests and handle missing curl.
+    fn emit_http_get(&mut self) {
+        self.line("fn __builtin_http_get(url: String) -> String {");
+        self.indent();
+        self.line("match std::process::Command::new(\"curl\").args([\"-s\", \"--\", &url]).output() {");
+        self.indent();
+        self.line("Ok(output) if output.status.success() => String::from_utf8(output.stdout).unwrap_or_default(),");
+        self.line("_ => String::new(),");
+        self.dedent();
+        self.line("}");
+        self.dedent();
+        self.line("}");
+        self.line("");
     }
 
-    /// Checks if any function in the program calls a given built-in.
-    fn uses_builtin(&self, program: &TypedProgram, name: &str) -> bool {
-        program.declarations.iter().any(|d| {
-            if let TypedDeclaration::Function(f) = d {
-                f.body.iter().any(|s| self.stmt_uses(s, name))
-            } else {
-                false
-            }
-        })
-    }
-
-    /// Checks if a statement contains a call to the named built-in.
-    fn stmt_uses(&self, stmt: &TypedStatement, name: &str) -> bool {
-        match stmt {
-            TypedStatement::Value(v) => self.expr_uses(&v.value, name),
-            TypedStatement::Returns(e) => self.expr_uses(e, name),
-        }
-    }
-
-    /// Checks if an expression contains a call to the named built-in.
-    fn expr_uses(&self, expr: &TypedExpr, name: &str) -> bool {
-        match &expr.kind {
-            TypedExprKind::Call(n, args) => n == name || args.iter().any(|a| self.expr_uses(a, name)),
-            TypedExprKind::QualifiedCall(_, n, args) => n == name || args.iter().any(|a| self.expr_uses(a, name)),
-            TypedExprKind::BinaryOp(l, _, r) => self.expr_uses(l, name) || self.expr_uses(r, name),
-            TypedExprKind::Match(s, arms) => {
-                self.expr_uses(s, name) || arms.iter().any(|a| self.expr_uses(&a.body, name))
-            },
-            TypedExprKind::Cons(h, t) => self.expr_uses(h, name) || self.expr_uses(t, name),
-            _ => false,
-        }
-    }
-
-    /// Emits a function call, with special handling for built-ins.
-    fn emit_call(&mut self, name: &str, args: &[TypedExpr]) {
-        match name {
-            "print" => {
+    /// Builtin names are available only when imported and cannot be shadowed
+    /// by functions in the same file.
+    fn emit_call(&mut self, name: &str, args: &'a [TypedExpr]) {
+        match (self.builtins, name, args) {
+            (true, "print", [arg]) => {
                 self.output.push_str("{ println!(\"{}\", ");
-                self.emit_expr(&args[0]);
+                self.emit_expr(arg);
                 self.output.push_str("); 0_i64 }");
             },
-            "concat" => {
+            (true, "concat", [first, second]) => {
                 self.output.push_str("format!(\"{}{}\", ");
-                self.emit_expr(&args[0]);
+                self.emit_expr(first);
                 self.output.push_str(", ");
-                self.emit_expr(&args[1]);
+                self.emit_expr(second);
                 self.output.push(')');
             },
-            "http_get" => {
-                self.output.push_str("__builtin_http_get(");
-                self.emit_expr(&args[0]);
-                self.output.push(')');
+            (true, "http_get", [_]) => {
+                self.output.push_str("__builtin_http_get");
+                self.emit_args(args);
             },
             _ => {
-                let name = if name == "main" { "synapse_main" } else { name };
-                self.output.push_str(name);
-                self.output.push('(');
-                for (i, arg) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.output.push_str(", ");
-                    }
-                    self.emit_expr(arg);
+                if self.locals.contains(name) {
+                    self.output.push_str("self::");
                 }
-                self.output.push(')');
+                self.output.push_str(&function_name(name));
+                self.emit_args(args);
             },
         }
+    }
+
+    /// Emits a call's arguments in evaluation order.
+    fn emit_args(&mut self, args: &'a [TypedExpr]) {
+        self.output.push('(');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.output.push_str(", ");
+            }
+            self.emit_expr(arg);
+        }
+        self.output.push(')');
     }
 
     // ---------------------------------------------------------------------------
@@ -967,9 +1169,13 @@ fn synapse_type_to_rust(ty: &str) -> &str {
 /// Converts a default value to a Rust literal for the given type.
 fn default_to_rust(ty: &str, val: &str) -> String {
     match ty {
-        "Int" => format!("{val}_i64"),
-        "Bool" => val.to_owned(),
-        _ => format!("\"{val}\".to_owned()"),
+        "Int" => val.parse::<i64>().map_or_else(
+            |_| "compile_error!(\"invalid Int default\")".to_owned(),
+            |n| format!("{n}_i64"),
+        ),
+        "Bool" if matches!(val, "true" | "false") => val.to_owned(),
+        "Bool" => "compile_error!(\"invalid Bool default\")".to_owned(),
+        _ => format!("{val:?}.to_owned()"),
     }
 }
 
@@ -1005,18 +1211,172 @@ fn binop_to_rust(op: BinOp) -> &'static str {
     }
 }
 
-/// Collects variable names that are in Cons-tail position (bound as `Box<List<_>>`).
-fn collect_box_vars(pattern: &Pattern) -> Vec<String> {
-    match pattern {
-        Pattern::Cons(_, tail, _) => {
-            let mut vars = Vec::new();
-            if let Pattern::Identifier(name, _) = tail.as_ref() {
-                vars.push(name.clone());
-            }
-            vars.extend(collect_box_vars(tail));
-            vars
-        },
-        _ => Vec::new(),
+/// Rust cannot express owned string literals or boxed tail destructuring
+/// directly in stable patterns. Test them by reference in a guard, then
+/// move out of the selected arm's boxes once its guards have passed.
+#[derive(Default)]
+struct LoweredPattern {
+    /// Tests that must all succeed before committing to the arm.
+    guards: Vec<String>,
+    /// Variable bindings needed after entering the arm.
+    bindings: Vec<String>,
+}
+
+impl LoweredPattern {
+    /// Formats the optional guard for an arm or a nested test.
+    fn guard(&self) -> String {
+        if self.guards.is_empty() {
+            String::new()
+        } else {
+            format!(" if {}", self.guards.join(" && "))
+        }
+    }
+
+    /// Generates a Rust pattern in the current ownership context.
+    fn lower(&mut self, pattern: &Pattern, next: &mut usize) -> String {
+        match pattern {
+            Pattern::IntLit(v, _) => format!("{v}_i64"),
+            Pattern::BoolLit(v, _) => v.to_string(),
+            Pattern::StringLit(s, _) => {
+                let name = format!("__synapse_string_{next}");
+                *next += 1;
+                self.guards.push(format!("{name}.as_str() == {s:?}"));
+                name
+            },
+            Pattern::Identifier(name, _) => rust_name(name).into_owned(),
+            Pattern::Wildcard(_) => "_".to_owned(),
+            Pattern::Nil(_) => "List::Nil".to_owned(),
+            Pattern::Cons(head, tail, _) => {
+                let head = self.lower(head, next);
+                let tail = match tail.as_ref() {
+                    Pattern::Identifier(name, _) => {
+                        let name = rust_name(name);
+                        self.bindings.push(format!("let {name} = *{name};"));
+                        name.into_owned()
+                    },
+                    Pattern::Wildcard(_) => "_".to_owned(),
+                    other => {
+                        let name = format!("__synapse_tail_{next}");
+                        *next += 1;
+                        let mut nested = Self::default();
+                        let pattern = nested.lower(other, next);
+                        self.guards
+                            .push(format!("matches!({name}.as_ref(), {pattern}{})", nested.guard()));
+                        self.bindings
+                            .push(format!("let {pattern} = *{name} else {{ unreachable!() }};"));
+                        self.bindings.extend(nested.bindings);
+                        name
+                    },
+                };
+                format!("List::Cons({head}, {tail})")
+            },
+        }
+    }
+}
+
+/// Reserves a disjoint namespace for native keywords, special prelude names
+/// and compiler-generated temporaries. Escaping the prefix keeps the mapping
+/// injective even for source names that already look like generated names.
+fn rust_name(name: &str) -> Cow<'_, str> {
+    /// Rust 2024 keywords and names used by the emitted prelude.
+    const RESERVED: &[&str] = &[
+        "Box",
+        "Err",
+        "List",
+        "None",
+        "Ok",
+        "Option",
+        "Self",
+        "Some",
+        "String",
+        "VALUE",
+        "Vec",
+        "_",
+        "abstract",
+        "as",
+        "async",
+        "await",
+        "become",
+        "box",
+        "break",
+        "const",
+        "continue",
+        "crate",
+        "do",
+        "dyn",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "final",
+        "fn",
+        "for",
+        "gen",
+        "if",
+        "impl",
+        "in",
+        "let",
+        "loop",
+        "macro",
+        "match",
+        "mod",
+        "move",
+        "mut",
+        "override",
+        "priv",
+        "pub",
+        "ref",
+        "return",
+        "self",
+        "static",
+        "std",
+        "struct",
+        "super",
+        "synapse_main",
+        "trait",
+        "true",
+        "try",
+        "type",
+        "typeof",
+        "unsafe",
+        "unsized",
+        "use",
+        "virtual",
+        "where",
+        "while",
+        "yield",
+    ];
+    if name.starts_with("__") || RESERVED.binary_search(&name).is_ok() {
+        Cow::Owned(format!("__synapse_user_{name}"))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Discards may repeat within a single parameter list.
+fn binding_name(name: &str) -> Cow<'_, str> {
+    if name == "_" {
+        Cow::Borrowed("_")
+    } else {
+        rust_name(name)
+    }
+}
+
+/// The Rust entry point is a generated wrapper around the source main.
+fn function_name(name: &str) -> Cow<'_, str> {
+    if name == "main" {
+        Cow::Borrowed("synapse_main")
+    } else {
+        rust_name(name)
+    }
+}
+
+/// Protect the wrapper's parser state from argument and environment bindings.
+fn argument_name(name: &str) -> Cow<'_, str> {
+    if matches!(name, "args" | "positionals" | "i") {
+        Cow::Owned(format!("__synapse_arg_{name}"))
+    } else {
+        rust_name(name)
     }
 }
 
@@ -1027,6 +1387,79 @@ fn collect_box_vars(pattern: &Pattern) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_owned_reads_clone_only_before_the_last_use() {
+        let source = "function id(String s) -> String\n  returns s\n\
+                      function twice(String s) -> String\n  value first = id(s)\n  returns id(s)\n\
+                      function choose(Bool flag, String s) -> String\n  returns match flag\n    when true -> id(s)\n    otherwise -> id(s)\n";
+        let rust = compile(source);
+        assert_eq!(rust.matches("s.clone()").count(), 1, "{rust}");
+        let recursive = compile(
+            "function length(List<Int> xs) -> Int\n  returns match xs\n    when Nil -> 0\n    when Cons(_, rest) -> 1 + length(rest)\n",
+        );
+        assert!(!recursive.contains(".clone()"), "{recursive}");
+    }
+
+    #[test]
+    fn literals_guards_and_tail_bindings_are_escaped_and_ordered() {
+        let rust = compile(
+            r#"function f() -> String
+  returns match Cons("a\b", Nil)
+    when Cons("a\b", Cons(next, rest)) -> next
+    otherwise -> "c\d"
+"#,
+        );
+        assert!(rust.contains("enum List<T>"), "{rust}");
+        assert!(rust.contains(r#".as_str() == "a\\b""#), "{rust}");
+        assert!(rust.contains(r#""c\\d".to_owned()"#), "{rust}");
+        assert!(rust.contains("matches!(__synapse_tail_"), "{rust}");
+        assert!(rust.contains("let rest = *rest;"), "{rust}");
+    }
+
+    #[test]
+    fn entry_runs_discarded_initializers_in_order() {
+        let rust = compile("value _ = 1\nvalue _ = 2\nfunction main() -> Int\n  returns 7");
+        assert!(rust.contains("__synapse_init_0();\n    __synapse_init_1();"));
+    }
+
+    #[test]
+    fn module_uses_the_root_list_type_and_public_getter() {
+        let source = "pub value words = Cons(\"a\", Nil)\nfunction main() -> List<String>\n  returns words\n";
+        let typed = crate::compile_check(source).unwrap();
+        let rust = emit_module(&typed);
+        assert!(rust.contains("use crate::List;"));
+        assert!(rust.contains("pub fn __synapse_value_words() -> List<String>"));
+        assert!(!rust.contains("enum List"));
+        assert!(!rust.contains("fn main()"));
+        assert!(emit(&typed).contains("fn main()"));
+    }
+
+    #[test]
+    fn local_builtin_names_skip_helper_lowering() {
+        let rust = compile("function http_get() -> Int\n  returns 1\nfunction print() -> Int\n  returns http_get()\n");
+        assert!(rust.contains("http_get()"));
+        assert!(!rust.contains("__builtin_http_get"));
+        let builtin = compile("import builtins\nvalue data = http_get(\"unused\")\n");
+        assert!(builtin.contains("Ok(output) if output.status.success()"));
+        assert!(builtin.contains("_ => String::new()"));
+    }
+
+    #[test]
+    fn compiler_names_remain_distinct_from_source_names() {
+        let rust = compile(
+            "function type(Int self) -> Int\n  returns self\nfunction main(Int args, Int next) -> Int\n  returns type(args + next)\n",
+        );
+        assert!(rust.contains("fn __synapse_user_type(__synapse_user_self: i64)"));
+        assert!(!rust.contains("let args = args[0]"));
+        assert_ne!(rust_name("type"), rust_name("__synapse_user_type"));
+        assert_ne!(function_name("main"), function_name("synapse_main"));
+        assert_ne!(argument_name("positionals"), argument_name("__synapse_arg_positionals"));
+        assert_eq!(default_to_rust("Int", "+42"), "42_i64");
+        assert!(default_to_rust("Bool", "yes").contains("compile_error!"));
+        assert!(default_to_rust("Int", "unavailable").contains("compile_error!"));
+        assert_eq!(default_to_rust("String", "a\\b\""), "\"a\\\\b\\\"\".to_owned()");
+    }
 
     #[test]
     fn emit_simple_function() {
@@ -1410,7 +1843,7 @@ mod tests {
         emit(&typed)
     }
 
-    /// Full pipeline with application metadata: lex -> parse -> check -> emit_with_application.
+    /// Full pipeline with application metadata: lex -> parse -> check -> `emit_with_application`.
     fn compile_with_app(source: &str, app: &AppMeta) -> String {
         let tokens = crate::lexer::lex(source).unwrap();
         let ast = crate::parser::parse(&tokens).unwrap();

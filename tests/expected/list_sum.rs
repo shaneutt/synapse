@@ -29,13 +29,13 @@ fn sum(xs: List<i64>) -> i64 {
         List::Nil => 0_i64,
         List::Cons(x, rest) => {
             let rest = *rest;
-            x + sum(rest)
+            (x + sum(rest))
         },
     }
 }
 
 fn synapse_main() -> i64 {
-    sum(List::Cons(1_i64, Box::new(List::Cons(2_i64, Box::new(List::Cons(3_i64, Box::new(List::Cons(4_i64, Box::new(List::Cons(5_i64, Box::new(List::Nil)))))))))))
+    sum(List::Cons(1_i64, Box::new(List::Cons(2_i64, Box::new(List::Cons(3_i64, Box::new(List::Cons(4_i64, Box::new(List::Cons(5_i64, Box::new(<List<i64>>::Nil)))))))))))
 }
 
 fn main() {
