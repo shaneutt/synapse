@@ -960,6 +960,7 @@ mod tests {
         module_apis.insert(
             "math".to_owned(),
             cortex::module::ModuleApi {
+                values: vec![],
                 name: "math".to_owned(),
                 functions: vec![],
             },
@@ -1074,6 +1075,7 @@ mod tests {
         module_apis.insert(
             "calc".to_owned(),
             cortex::module::ModuleApi {
+                values: vec![],
                 name: "calc".to_owned(),
                 functions: vec![],
             },

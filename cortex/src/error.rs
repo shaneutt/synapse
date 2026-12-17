@@ -88,6 +88,10 @@ pub enum LexError {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
+    /// The caller supplied a token slice without the lexer's final marker.
+    #[error("expected a token stream ending with an EOF marker")]
+    MissingEof,
+
     /// Found a token that does not fit the current grammar rule.
     #[error("{span}: expected {expected}, found {found}")]
     Unexpected {
@@ -167,6 +171,31 @@ pub enum TypeError {
     #[error("{span}: function body must end with 'returns'")]
     MissingReturn {
         /// Error location.
+        span: Span,
+    },
+
+    /// The application wrapper accepts only scalar arguments.
+    #[error("{span}: main parameters must be Int, Bool or String, found {found}")]
+    UnsupportedMainParam {
+        /// Parameter location.
+        span: Span,
+        /// The unsupported type.
+        found: Type,
+    },
+
+    /// A pattern, parameter list or module defines the same name twice.
+    #[error("{span}: duplicate binding '{name}'")]
+    DuplicateBinding {
+        /// Location of the repeated binding.
+        span: Span,
+        /// Duplicated name.
+        name: String,
+    },
+
+    /// At least one possible input has no matching arm.
+    #[error("{span}: non-exhaustive match, add a missing pattern or 'otherwise'")]
+    NonExhaustiveMatch {
+        /// Location of the match expression.
         span: Span,
     },
 

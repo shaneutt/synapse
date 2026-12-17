@@ -30,6 +30,7 @@ pub enum Import {
 /// let prog = Program {
 ///     declarations: vec![],
 ///     imports: vec![],
+///     import_spans: vec![],
 /// };
 /// assert!(prog.declarations.is_empty());
 /// ```
@@ -39,6 +40,8 @@ pub struct Program {
     pub declarations: Vec<Declaration>,
     /// Import statements in source order.
     pub imports: Vec<Import>,
+    /// Locations of the corresponding `import` keywords in source order.
+    pub import_spans: Vec<Span>,
 }
 
 /// A top-level declaration.

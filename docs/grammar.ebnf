@@ -25,17 +25,20 @@ func_body      = statement+ ;
 statement      = value_decl
                | returns_expr ;
 
-value_decl     = "value" IDENTIFIER "=" expression NEWLINE ;
+value_decl     = "value" IDENTIFIER "=" line_expr ;
 
-returns_expr   = "returns" expression NEWLINE ;
+returns_expr   = "returns" line_expr ;
+
+line_expr      = match_expr
+               | binary_expr NEWLINE ;
 
 expression     = match_expr
                | binary_expr ;
 
-match_expr     = "match" expression NEWLINE when_clause+ ;
+match_expr     = "match" binary_expr NEWLINE INDENT when_clause+ DEDENT ;
 
-when_clause    = INDENT "when" pattern "->" expression NEWLINE
-               | INDENT "otherwise" "->" expression NEWLINE ;
+when_clause    = "when" pattern "->" line_expr
+               | "otherwise" "->" line_expr ;
 
 pattern        = literal
                | IDENTIFIER

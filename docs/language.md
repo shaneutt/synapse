@@ -3,8 +3,9 @@
 ## Overview
 
 Synapse is a purely functional language that transpiles to
-Rust. Programs consist of function declarations. The entry
-point is a function named `main`.
+Rust. Programs contain functions and top-level values.
+The entry point is a function named `main`. Its command-line
+parameters can be `Int`, `Bool` or `String`.
 
 ## Imports
 
@@ -28,7 +29,10 @@ Three forms are supported:
 Built-in functions (`print`, `http_get`, `concat`) are
 only available when `import builtins` is present.
 
-Imported modules are accessed via qualified names:
+Import each module before accessing its public functions or
+values. For example, `import math` makes a public function
+`math.add(1, 2)` and a public value `math.answer` available
+if the module exports them.
 
 ```synapse
 import builtins
@@ -53,9 +57,9 @@ function helper(Int x) -> Int
   returns x + 1
 ```
 
-Without `pub`, declarations are module-private. The
-`main` function is always accessible regardless of
-visibility.
+Without `pub`, declarations are module-private. The entry
+point runs regardless of its visibility. Top-level value
+names must be unique within a module.
 
 ## Types
 
@@ -73,8 +77,8 @@ function add(Int a, Int b) -> Int
   returns a + b
 ```
 
-Parameters are typed. Return type follows `->`. The body
-is indented and consists of statements.
+Parameters have distinct names and explicit types. The return
+type follows `->`. The body is indented and consists of statements.
 
 ## Statements
 
@@ -116,12 +120,28 @@ match n
   otherwise -> n * factorial(n - 1)
 ```
 
-Each arm is `when pattern -> expression`. Use `otherwise`
-as a catch-all.
+Start each arm on its own line. The patterns must match
+the input type and cover every possible input. Use
+`otherwise` as a catch-all. A name can be bound only once
+within a pattern.
+
+A match can initialize a value. Dedent the next statement
+to the level of the binding.
+
+```synapse
+function sign(Bool positive) -> Int
+  value n = match positive
+    when true -> 1
+    when false -> 0
+  returns n
+```
 
 ## Lists
 
-Construct with `Cons` and `Nil`:
+Construct lists with `Cons` and `Nil`. Elements must have
+the same type at every nesting level. Cortex infers the
+element type of an empty list from its uses and defaults
+to `Int` if no use constrains it.
 
 ```synapse
 Cons(1, Cons(2, Cons(3, Nil)))

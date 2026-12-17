@@ -443,6 +443,7 @@ mod tests {
         apis.insert(
             "builtins".to_owned(),
             ModuleApi {
+                values: vec![],
                 name: "builtins".to_owned(),
                 functions: vec![
                     FunctionSig {
@@ -512,6 +513,7 @@ mod tests {
         apis.insert(
             "math".to_owned(),
             ModuleApi {
+                values: vec![],
                 name: "math".to_owned(),
                 functions: vec![FunctionSig {
                     name: "factorial".to_owned(),
@@ -601,6 +603,7 @@ mod tests {
         apis.insert(
             "helper".to_owned(),
             ModuleApi {
+                values: vec![],
                 name: "helper".to_owned(),
                 functions: vec![FunctionSig {
                     name: "greet".to_owned(),
@@ -664,6 +667,7 @@ mod tests {
         apis.insert(
             "builtins".to_owned(),
             ModuleApi {
+                values: vec![],
                 name: "builtins".to_owned(),
                 functions: vec![FunctionSig {
                     name: "print".to_owned(),
@@ -718,6 +722,7 @@ mod tests {
         apis.insert(
             "calculator".to_owned(),
             ModuleApi {
+                values: vec![],
                 name: "calculator".to_owned(),
                 functions: vec![FunctionSig {
                     name: "factorial".to_owned(),

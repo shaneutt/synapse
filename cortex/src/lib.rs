@@ -83,7 +83,36 @@ impl std::error::Error for CompileCheckError {}
 /// [`TypedProgram`]: crate::typed_ast::TypedProgram
 /// [`CompileCheckError`]: crate::CompileCheckError
 pub fn compile_check(source: &str) -> Result<TypedProgram, CompileCheckError> {
+    compile_check_with_modules(source, &module::ModuleMap::new())
+}
+
+/// Runs the Cortex front end with the public APIs of available modules.
+///
+/// Each referenced module must be imported by the source program.
+///
+/// # Errors
+///
+/// Returns [`CompileCheckError`] for invalid source, unresolved imports,
+/// or references to values or functions outside the public API.
+///
+/// ```
+/// # use cortex::{compile_check, compile_check_with_modules, module::{extract_api, ModuleMap}};
+/// let math = compile_check("pub value answer = 42\nvalue secret = 0\n").unwrap();
+/// let apis = ModuleMap::from([("math".to_owned(), extract_api("math", &math))]);
+/// let src = "import math\nfunction f() -> Int\n  returns math.answer\n";
+/// assert!(compile_check_with_modules(src, &apis).is_ok());
+/// assert!(compile_check_with_modules(&src.replace("answer", "secret"), &apis).is_err());
+/// assert!(compile_check_with_modules(&src.replace("import math", ""), &apis).is_err());
+/// let err = compile_check("import builtins\n\nimport math\nvalue x = 1").unwrap_err();
+/// assert!(err.to_string().contains("3:1: unknown module 'math'"));
+/// ```
+///
+/// [`CompileCheckError`]: crate::CompileCheckError
+pub fn compile_check_with_modules(
+    source: &str,
+    modules: &module::ModuleMap,
+) -> Result<TypedProgram, CompileCheckError> {
     let tokens = lexer::lex(source).map_err(CompileCheckError::Lex)?;
     let ast = parser::parse(&tokens).map_err(CompileCheckError::Parse)?;
-    checker::check(&ast).map_err(CompileCheckError::Type)
+    checker::check_with_modules(&ast, modules).map_err(CompileCheckError::Type)
 }

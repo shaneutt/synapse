@@ -40,6 +40,7 @@ pub struct FunctionSig {
 /// let api = ModuleApi {
 ///     name: "math".to_owned(),
 ///     functions: vec![],
+///     values: vec![],
 /// };
 /// assert!(api.functions.is_empty());
 /// ```
@@ -49,6 +50,8 @@ pub struct ModuleApi {
     pub name: String,
     /// Public function signatures exported by this module.
     pub functions: Vec<FunctionSig>,
+    /// Public top-level values and their inferred types.
+    pub values: Vec<(String, Type)>,
 }
 
 /// Scans a directory for `.synapse` files and returns `(module_name, path)` pairs.
@@ -56,12 +59,16 @@ pub struct ModuleApi {
 /// The module name is the file stem. Files are returned in sorted order
 /// for deterministic builds.
 ///
-/// ```no_run
+/// ```
 /// # use cortex::module::discover_modules;
-/// let modules = discover_modules(std::path::Path::new("src"));
-/// for (name, path) in &modules {
-///     println!("{name}: {}", path.display());
-/// }
+/// let dir = tempfile::tempdir().unwrap();
+/// std::fs::create_dir(dir.path().join("archive.synapse")).unwrap();
+/// let source = dir.path().join("math.synapse");
+/// std::fs::write(&source, "pub value answer = 42").unwrap();
+/// assert_eq!(
+///     discover_modules(dir.path()),
+///     vec![("math".to_owned(), source)]
+/// );
 /// ```
 pub fn discover_modules(dir: &Path) -> Vec<(String, PathBuf)> {
     tracing::debug!(dir = %dir.display(), "discovering synapse modules");
@@ -73,7 +80,7 @@ pub fn discover_modules(dir: &Path) -> Vec<(String, PathBuf)> {
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "synapse") {
+            if path.extension().is_some_and(|ext| ext == "synapse") && path.is_file() {
                 let stem = path.file_stem()?.to_string_lossy().into_owned();
                 Some((stem, path))
             } else {
@@ -88,7 +95,7 @@ pub fn discover_modules(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// Extracts the public API from a type-checked program.
 ///
-/// Iterates all declarations and collects signatures for `pub` functions.
+/// Collects public function signatures and the types of public values.
 ///
 /// ```
 /// # use cortex::{module::extract_api, typed_ast::*, ast::*, token::Span};
@@ -136,27 +143,24 @@ pub fn discover_modules(dir: &Path) -> Vec<(String, PathBuf)> {
 /// ```
 pub fn extract_api(module_name: &str, program: &TypedProgram) -> ModuleApi {
     tracing::debug!(module = module_name, "extracting module API");
-    let functions = program
-        .declarations
-        .iter()
-        .filter_map(|decl| {
-            if let TypedDeclaration::Function(f) = decl {
-                if f.is_public {
-                    let params = f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
-                    return Some(FunctionSig {
-                        name: f.name.clone(),
-                        params,
-                        return_type: f.return_type.clone(),
-                    });
-                }
-            }
-            None
-        })
-        .collect();
+    let mut functions = Vec::new();
+    let mut values = Vec::new();
+    for decl in &program.declarations {
+        match decl {
+            TypedDeclaration::Function(f) if f.is_public => functions.push(FunctionSig {
+                name: f.name.clone(),
+                params: f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect(),
+                return_type: f.return_type.clone(),
+            }),
+            TypedDeclaration::Value(v) if v.is_public && v.name != "_" => values.push((v.name.clone(), v.ty.clone())),
+            _ => {},
+        }
+    }
 
     ModuleApi {
         name: module_name.to_owned(),
         functions,
+        values,
     }
 }
 
@@ -184,6 +188,7 @@ mod tests {
         std::fs::write(dir.path().join("math.synapse"), "").unwrap();
         std::fs::write(dir.path().join("utils.synapse"), "").unwrap();
         std::fs::write(dir.path().join("readme.txt"), "").unwrap();
+        std::fs::create_dir(dir.path().join("archive.synapse")).unwrap();
 
         let modules = discover_modules(dir.path());
         assert_eq!(modules.len(), 2, "should find exactly two .synapse files");
@@ -260,6 +265,16 @@ mod tests {
         assert_eq!(api.functions[0].params[0], ("a".to_owned(), Type::Int));
         assert_eq!(api.functions[0].params[1], ("b".to_owned(), Type::Str));
         assert_eq!(api.functions[0].return_type, Type::Bool);
+    }
+
+    #[test]
+    fn extract_api_respects_value_visibility() {
+        let typed =
+            crate::compile_check("value secret = 1\npub value _ = 0\npub value answer = secret + 41\n").unwrap();
+        assert_eq!(
+            extract_api("math", &typed).values,
+            vec![("answer".to_owned(), Type::Int)]
+        );
     }
 
     #[test]

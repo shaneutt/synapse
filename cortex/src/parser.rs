@@ -19,11 +19,19 @@ use crate::{
 /// let tokens = lex("function f() -> Int\n  returns 0\n").unwrap();
 /// let program = parse(&tokens).unwrap();
 /// assert_eq!(program.declarations.len(), 1);
+/// let source = "function f() -> Int\n  value x = match true\n    otherwise -> 2\n  returns x\n";
+/// assert!(parse(&lex(source).unwrap()).is_ok());
+/// let joined = "value x = match true\n  when true -> 2 otherwise -> 1\n";
+/// assert!(parse(&lex(joined).unwrap()).is_err());
+/// assert!(parse(&[]).is_err());
 /// ```
 ///
 /// [`Program`]: crate::ast::Program
 /// [`ParseError`]: crate::error::ParseError
 pub fn parse(tokens: &[Token]) -> Result<Program, ParseError> {
+    if !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {
+        return Err(ParseError::MissingEof);
+    }
     Parser::new(tokens).parse_program()
 }
 
@@ -51,7 +59,12 @@ impl<'t> Parser<'t> {
 
     /// Parses a complete program (imports followed by declarations).
     fn parse_program(&mut self) -> Result<Program, ParseError> {
-        let imports = self.parse_imports()?;
+        let mut imports = Vec::new();
+        let mut import_spans = Vec::new();
+        while self.at(&TokenKind::Import) {
+            import_spans.push(self.peek().span);
+            imports.push(self.parse_import()?);
+        }
         let mut declarations = Vec::new();
         while !self.at_eof() {
             declarations.push(self.parse_declaration()?);
@@ -59,16 +72,11 @@ impl<'t> Parser<'t> {
         if declarations.is_empty() {
             return Err(self.unexpected("declaration"));
         }
-        Ok(Program { declarations, imports })
-    }
-
-    /// Parses zero or more `import` statements at the top of a program.
-    fn parse_imports(&mut self) -> Result<Vec<Import>, ParseError> {
-        let mut imports = Vec::new();
-        while self.at(&TokenKind::Import) {
-            imports.push(self.parse_import()?);
-        }
-        Ok(imports)
+        Ok(Program {
+            declarations,
+            imports,
+            import_spans,
+        })
     }
 
     /// Parses a single `import` statement.
@@ -85,7 +93,7 @@ impl<'t> Parser<'t> {
             let (name, _) = self.expect_identifier()?;
             Import::SynapseModule(name)
         };
-        self.expect_statement_end()?;
+        self.expect(&TokenKind::Newline)?;
         Ok(import)
     }
 
@@ -199,8 +207,7 @@ impl<'t> Parser<'t> {
         let span = self.expect(&TokenKind::Value)?.span;
         let (name, _) = self.expect_identifier()?;
         self.expect(&TokenKind::Equals)?;
-        let value = self.parse_expression()?;
-        self.expect_statement_end()?;
+        let value = self.parse_line_expression()?;
         Ok(ValueDecl {
             name,
             is_public,
@@ -217,14 +224,24 @@ impl<'t> Parser<'t> {
     /// Parses a returns statement.
     fn parse_returns(&mut self) -> Result<Statement, ParseError> {
         self.expect(&TokenKind::Returns)?;
-        let expr = self.parse_expression()?;
-        self.expect_statement_end()?;
+        let expr = self.parse_line_expression()?;
         Ok(Statement::Returns(expr))
     }
 
     // ---------------------------------------------------------------------------
     // Expressions
     // ---------------------------------------------------------------------------
+
+    /// Parses a statement or arm body. A match consumes the newline of its
+    /// final arm and ends at the following dedent.
+    fn parse_line_expression(&mut self) -> Result<Expression, ParseError> {
+        if self.at(&TokenKind::Match) {
+            return self.parse_match_expr();
+        }
+        let expr = self.parse_binary_expr(0)?;
+        self.expect(&TokenKind::Newline)?;
+        Ok(expr)
+    }
 
     /// Parses an expression (match or binary).
     fn parse_expression(&mut self) -> Result<Expression, ParseError> {
@@ -265,10 +282,7 @@ impl<'t> Parser<'t> {
             self.parse_pattern()?
         };
         self.expect(&TokenKind::Arrow)?;
-        let body = self.parse_expression()?;
-        if self.at(&TokenKind::Newline) {
-            self.advance();
-        }
+        let body = self.parse_line_expression()?;
         Ok(MatchArm { body, pattern, span })
     }
 
@@ -512,18 +526,6 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// Consumes a newline, or accepts Dedent/Eof as implicit end-of-statement.
-    fn expect_statement_end(&mut self) -> Result<(), ParseError> {
-        match self.peek().kind {
-            TokenKind::Newline => {
-                self.advance();
-                Ok(())
-            },
-            TokenKind::Dedent | TokenKind::Eof => Ok(()),
-            _ => Err(self.unexpected("end of statement")),
-        }
-    }
-
     /// Builds an error for the current token.
     fn unexpected(&self, expected: &str) -> ParseError {
         let tok = self.peek();
@@ -542,6 +544,14 @@ impl<'t> Parser<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_end_marker_is_a_parse_error() {
+        let tokens = crate::lexer::lex("value x = 1").unwrap();
+        for len in 0..tokens.len() {
+            assert_eq!(parse(&tokens[..len]), Err(ParseError::MissingEof));
+        }
+    }
 
     #[test]
     fn simple_function() {
@@ -581,6 +591,33 @@ mod tests {
         assert_eq!(f.body.len(), 2, "two statements");
         assert!(matches!(f.body[0], Statement::Value(_)), "value decl");
         assert!(matches!(f.body[1], Statement::Returns(_)), "returns");
+    }
+
+    #[test]
+    fn match_initializer_ends_at_its_dedent() {
+        let source = "value x = match true\n  otherwise -> 1\nfunction f() -> Int\n  value y = match false\n    otherwise -> x\n  returns y";
+        let program = parse_ok(source);
+        assert_eq!(program.declarations.len(), 2);
+        let Declaration::Function(f) = &program.declarations[1] else {
+            panic!("expected function")
+        };
+        assert!(matches!(
+            f.body.as_slice(),
+            [Statement::Value(_), Statement::Returns(_)]
+        ));
+    }
+
+    #[test]
+    fn match_arms_require_separate_lines() {
+        let source = "value x = match true\n  when true -> 1 otherwise -> 0";
+        assert!(matches!(
+            parse_err(source),
+            ParseError::Unexpected {
+                found: TokenKind::Otherwise,
+                ..
+            }
+        ));
+        parse_ok("value x = match true\n  when true -> match false\n    otherwise -> 1\n  otherwise -> 0");
     }
 
     #[test]
@@ -701,6 +738,8 @@ mod tests {
     fn multiple_imports() {
         let prog = parse_ok("import builtins\nimport math\nfunction f() -> Int\n  returns 42\n");
         assert_eq!(prog.imports.len(), 2, "two imports");
+        assert_eq!(prog.import_spans[0].line, 1);
+        assert_eq!(prog.import_spans[1].line, 2);
         assert_eq!(prog.imports[0], Import::Builtins);
         assert_eq!(prog.imports[1], Import::SynapseModule("math".to_owned()));
     }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::{
     ast::{self, BinOp, Import, Pattern, Type},
@@ -23,6 +23,38 @@ use crate::{
 /// let ast = parse(&tokens).unwrap();
 /// let typed = check(&ast).unwrap();
 /// assert_eq!(typed.declarations.len(), 1);
+/// ```
+///
+/// List elements must agree at every nesting level. Empty lists can take
+/// their element type from a later use or another match arm.
+///
+/// ```
+/// # use cortex::compile_check;
+/// let src = "function f() -> List<List<Bool>>\n  value xs = Nil\n  returns Cons(xs, Nil)";
+/// assert!(compile_check(src).is_ok());
+/// assert!(compile_check("value xs = Cons(1, Cons(true, Nil))").is_err());
+/// assert!(compile_check("function main(List<Int> xs) -> List<Int>\n  returns xs").is_err());
+/// ```
+///
+/// Match arms must cover all inputs and bind distinct names.
+///
+/// ```
+/// # use cortex::compile_check;
+/// let src = "value n = match true\n  when false -> 0\n  when true -> 1";
+/// assert!(compile_check(src).is_ok());
+/// assert!(compile_check(&src.replace("when true", "when 1")).is_err());
+/// assert!(compile_check("value n = match true\n  when false -> 0").is_err());
+/// assert!(compile_check("function f(Int x, Int x) -> Int\n  returns x").is_err());
+/// ```
+///
+/// Only the built-in functions are visible through `builtins`.
+///
+/// ```
+/// # use cortex::compile_check;
+/// let src = "function local() -> Int\n  returns 1\nvalue x = builtins.local()";
+/// assert!(compile_check(src).is_err());
+/// assert!(compile_check(&format!("import builtins\n{src}")).is_err());
+/// assert!(compile_check("import builtins\nvalue x = builtins.print(\"ok\")").is_ok());
 /// ```
 ///
 /// [`Program`]: crate::ast::Program
@@ -54,6 +86,7 @@ pub fn check(program: &ast::Program) -> Result<TypedProgram, TypeError> {
 ///     "math".to_owned(),
 ///     ModuleApi {
 ///         name: "math".to_owned(),
+///         values: vec![],
 ///         functions: vec![FunctionSig {
 ///             name: "add".to_owned(),
 ///             params: vec![("a".to_owned(), Type::Int), ("b".to_owned(), Type::Int)],
@@ -66,6 +99,8 @@ pub fn check(program: &ast::Program) -> Result<TypedProgram, TypeError> {
 /// let ast = parse(&tokens).unwrap();
 /// let typed = check_with_modules(&ast, &modules).unwrap();
 /// assert_eq!(typed.declarations.len(), 1);
+/// let unimported = parse(&lex("value n = math.add(1, 2)").unwrap()).unwrap();
+/// assert!(check_with_modules(&unimported, &modules).is_err());
 /// ```
 ///
 /// [`ModuleMap`]: crate::module::ModuleMap
@@ -73,567 +108,629 @@ pub fn check(program: &ast::Program) -> Result<TypedProgram, TypeError> {
 /// [`UnknownModuleFunction`]: crate::error::TypeError::UnknownModuleFunction
 /// [`ModuleVisibility`]: crate::error::TypeError::ModuleVisibility
 pub fn check_with_modules(program: &ast::Program, modules: &ModuleMap) -> Result<TypedProgram, TypeError> {
-    Checker::new(modules.clone()).check_program(program)
+    Checker::new(program, modules)?.check_program(program)
 }
 
-// ---------------------------------------------------------------------------
-// Function Signatures
-// ---------------------------------------------------------------------------
-
-/// Stores parameter types and return type for a function.
-#[derive(Debug, Clone)]
-struct FnSig {
-    /// Parameter types in declaration order.
-    params: Vec<Type>,
-    /// Declared return type.
-    return_type: Type,
+/// Synapse types have a scalar base and zero or more list layers.
+/// The base of an empty list stays open until a use constrains it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Inferred {
+    /// Number of enclosing list constructors.
+    depth: usize,
+    /// Element type, possibly awaiting a constraint.
+    base: Base,
 }
 
-// ---------------------------------------------------------------------------
-// Type Environment
-// ---------------------------------------------------------------------------
-
-/// Scoped variable and function type environment.
-struct TypeEnv {
-    /// Stack of variable scopes (innermost last).
-    scopes: Vec<HashMap<String, Type>>,
-    /// Registered function signatures.
-    functions: HashMap<String, FnSig>,
+/// The innermost type of an inferred expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+    /// Integer.
+    Int,
+    /// Boolean.
+    Bool,
+    /// String.
+    Str,
+    /// Index into the current program's type substitutions.
+    Variable(usize),
 }
 
-impl TypeEnv {
-    /// Creates an empty environment with one scope.
-    fn new() -> Self {
-        Self {
-            scopes: vec![HashMap::new()],
-            functions: HashMap::new(),
+impl Inferred {
+    /// Creates the type of a list with this element type.
+    fn list(mut self) -> Self {
+        self.depth += 1;
+        self
+    }
+}
+
+impl From<&Type> for Inferred {
+    fn from(ty: &Type) -> Self {
+        let base = match ty {
+            Type::Int => Base::Int,
+            Type::Bool => Base::Bool,
+            Type::Str => Base::Str,
+            Type::List(elem) => return Self::from(elem.as_ref()).list(),
+        };
+        Self { depth: 0, base }
+    }
+}
+
+/// Constraints from uses of `Nil`, including through values and nested patterns.
+#[derive(Default)]
+struct Inference {
+    /// A variable can resolve to a whole type, including additional list layers.
+    bindings: Vec<Option<Inferred>>,
+}
+
+impl Inference {
+    /// Creates an independent unknown type for a new element.
+    fn fresh(&mut self) -> Inferred {
+        let base = Base::Variable(self.bindings.len());
+        self.bindings.push(None);
+        Inferred { depth: 0, base }
+    }
+
+    /// Follows variable bindings and shortens chains for subsequent lookups.
+    fn resolve(&mut self, mut ty: Inferred) -> Inferred {
+        let mut current = ty;
+        while let Base::Variable(index) = ty.base {
+            let Some(bound) = self.bindings[index] else { break };
+            ty.depth += bound.depth;
+            ty.base = bound.base;
         }
+        while let Base::Variable(index) = current.base {
+            let Some(bound) = self.bindings[index] else { break };
+            if bound.base == ty.base {
+                break;
+            }
+            self.bindings[index] = Some(Inferred {
+                depth: ty.depth - current.depth,
+                base: ty.base,
+            });
+            current.depth += bound.depth;
+            current.base = bound.base;
+        }
+        ty
     }
 
-    /// Pushes a new variable scope.
-    fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
+    /// Defaults only genuinely unconstrained elements to `Int`.
+    fn concrete(&mut self, ty: Inferred) -> Type {
+        let resolved = self.resolve(ty);
+        let mut ty = match resolved.base {
+            Base::Int | Base::Variable(_) => Type::Int,
+            Base::Bool => Type::Bool,
+            Base::Str => Type::Str,
+        };
+        for _ in 0..resolved.depth {
+            ty = Type::List(Box::new(ty));
+        }
+        ty
     }
 
-    /// Pops the innermost variable scope.
-    fn pop_scope(&mut self) {
-        self.scopes.pop();
-    }
-
-    /// Defines a variable in the current scope.
-    fn define(&mut self, name: String, ty: Type) {
-        self.scopes.last_mut().unwrap().insert(name, ty);
-    }
-
-    /// Looks up a variable by name, searching from innermost scope outward.
-    fn lookup(&self, name: &str) -> Option<&Type> {
-        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    /// Unifies two types. Cancel common list layers before binding an
+    /// unknown element, and reject a variable containing itself.
+    fn unify(&mut self, actual: Inferred, expected: Inferred, span: Span) -> Result<(), TypeError> {
+        let actual = self.resolve(actual);
+        let expected = self.resolve(expected);
+        if actual == expected {
+            return Ok(());
+        }
+        for (var, other) in [(actual, expected), (expected, actual)] {
+            if let Base::Variable(id) = var.base {
+                if var.base != other.base && var.depth <= other.depth {
+                    self.bindings[id] = Some(Inferred {
+                        base: other.base,
+                        depth: other.depth - var.depth,
+                    });
+                    return Ok(());
+                }
+            }
+        }
+        Err(TypeError::Mismatch {
+            span,
+            expected: self.concrete(expected),
+            found: self.concrete(actual),
+        })
     }
 }
 
-// ---------------------------------------------------------------------------
-// Checker
-// ---------------------------------------------------------------------------
-
-/// Type checker state.
-struct Checker {
-    /// The type environment with scopes and function signatures.
-    env: TypeEnv,
-    /// Available external module APIs for cross-module resolution.
-    modules: ModuleMap,
+/// Builtin signatures are independent of the user's function declarations.
+fn builtin(name: &str) -> Option<(&'static [Type], Type)> {
+    match name {
+        "print" => Some((&[Type::Str], Type::Int)),
+        "http_get" => Some((&[Type::Str], Type::Str)),
+        "concat" => Some((&[Type::Str, Type::Str], Type::Str)),
+        _ => None,
+    }
 }
 
-impl Checker {
-    /// Creates a new checker with the given module map.
-    fn new(modules: ModuleMap) -> Self {
-        Self {
-            env: TypeEnv::new(),
-            modules,
+/// Type checker for a single source module.
+struct Checker<'a> {
+    /// Local declarations registered before checking function bodies.
+    functions: HashMap<&'a str, &'a ast::Function>,
+    /// Nested variable scopes, starting with the top-level values.
+    scopes: Vec<HashMap<&'a str, Inferred>>,
+    /// Public APIs supplied by the caller.
+    modules: &'a ModuleMap,
+    /// Imports constrain which available APIs can be used.
+    imports: &'a [Import],
+    /// Element types inferred across the entire program.
+    inference: Inference,
+    /// Expression types in postorder, consumed once during annotation.
+    annotations: VecDeque<Inferred>,
+}
+
+impl<'a> Checker<'a> {
+    /// Validates imports and registers local signatures before checking bodies.
+    fn new(program: &'a ast::Program, modules: &'a ModuleMap) -> Result<Self, TypeError> {
+        for (index, import) in program.imports.iter().enumerate() {
+            if let Import::SynapseModule(name) = import {
+                if !modules.contains_key(name) {
+                    return Err(TypeError::UnknownModule {
+                        span: program.import_spans.get(index).copied().unwrap_or(Span {
+                            line: 1,
+                            column: 1,
+                            length: 0,
+                        }),
+                        name: name.clone(),
+                    });
+                }
+            }
         }
-    }
-
-    /// Registers built-in function signatures (print, `http_get`, concat).
-    fn register_builtins(&mut self) {
-        self.env.functions.insert(
-            "print".to_owned(),
-            FnSig {
-                params: vec![Type::Str],
-                return_type: Type::Int,
-            },
-        );
-        self.env.functions.insert(
-            "http_get".to_owned(),
-            FnSig {
-                params: vec![Type::Str],
-                return_type: Type::Str,
-            },
-        );
-        self.env.functions.insert(
-            "concat".to_owned(),
-            FnSig {
-                params: vec![Type::Str, Type::Str],
-                return_type: Type::Str,
-            },
-        );
-    }
-
-    /// Checks a complete program (two-pass: register signatures, then check bodies).
-    fn check_program(&mut self, program: &ast::Program) -> Result<TypedProgram, TypeError> {
-        let has_builtins = program.imports.iter().any(|i| matches!(i, Import::Builtins));
-        if has_builtins {
-            self.register_builtins();
-        }
-
-        self.validate_module_imports(program)?;
-
+        let has_builtins = program.imports.contains(&Import::Builtins);
+        let mut functions = HashMap::new();
         for decl in &program.declarations {
             if let ast::Declaration::Function(f) = decl {
-                if self.env.functions.contains_key(&f.name) {
+                if (has_builtins && builtin(&f.name).is_some()) || functions.insert(f.name.as_str(), f).is_some() {
                     return Err(TypeError::DuplicateFn {
                         span: f.span,
                         name: f.name.clone(),
                     });
                 }
-                let sig = FnSig {
-                    params: f.params.iter().map(|p| p.ty.clone()).collect(),
-                    return_type: f.return_type.clone(),
-                };
-                self.env.functions.insert(f.name.clone(), sig);
             }
         }
+        Ok(Self {
+            functions,
+            scopes: vec![HashMap::new()],
+            modules,
+            imports: &program.imports,
+            inference: Inference::default(),
+            annotations: VecDeque::new(),
+        })
+    }
 
-        let mut declarations = Vec::new();
+    /// Collects constraints before annotating so a later use can resolve an
+    /// earlier empty list binding, even when the binding is at module scope.
+    fn check_program(mut self, program: &'a ast::Program) -> Result<TypedProgram, TypeError> {
         for decl in &program.declarations {
-            declarations.push(self.check_declaration(decl)?);
+            match decl {
+                ast::Declaration::Function(f) => self.check_function(f)?,
+                ast::Declaration::Value(v) => {
+                    let ty = self.check_expr(&v.value)?;
+                    self.bind(&v.name, ty, v.span)?;
+                },
+            }
         }
+        let declarations = program
+            .declarations
+            .iter()
+            .map(|decl| self.annotate_declaration(decl))
+            .collect();
+        debug_assert!(self.annotations.is_empty());
         Ok(TypedProgram {
             declarations,
             imports: program.imports.clone(),
         })
     }
 
-    /// Checks a single declaration.
-    fn check_declaration(&mut self, decl: &ast::Declaration) -> Result<TypedDeclaration, TypeError> {
-        match decl {
-            ast::Declaration::Function(f) => self.check_function(f).map(TypedDeclaration::Function),
-            ast::Declaration::Value(v) => self.check_top_value(v).map(TypedDeclaration::Value),
+    /// Binds a unique name in a parameter list, pattern or module.
+    fn bind(&mut self, name: &'a str, ty: Inferred, span: Span) -> Result<(), TypeError> {
+        if name != "_" && self.scopes.last_mut().unwrap().insert(name, ty).is_some() {
+            return Err(TypeError::DuplicateBinding {
+                name: name.to_owned(),
+                span,
+            });
         }
+        Ok(())
     }
 
-    /// Checks a function declaration.
-    fn check_function(&mut self, func: &ast::Function) -> Result<TypedFunction, TypeError> {
-        self.env.push_scope();
+    /// Checks parameters, body bindings and return expressions.
+    fn check_function(&mut self, func: &'a ast::Function) -> Result<(), TypeError> {
+        self.scopes.push(HashMap::new());
         for param in &func.params {
-            self.env.define(param.name.clone(), param.ty.clone());
+            if func.name == "main" && matches!(param.ty, Type::List(_)) {
+                return Err(TypeError::UnsupportedMainParam {
+                    span: param.span,
+                    found: param.ty.clone(),
+                });
+            }
+            self.bind(&param.name, Inferred::from(&param.ty), param.span)?;
         }
-
-        let mut body = Vec::new();
         for stmt in &func.body {
-            body.push(self.check_statement(stmt, &func.return_type)?);
+            match stmt {
+                ast::Statement::Value(v) => {
+                    let ty = self.check_expr(&v.value)?;
+                    if v.name != "_" {
+                        self.scopes.last_mut().unwrap().insert(&v.name, ty);
+                    }
+                },
+                ast::Statement::Returns(expr) => {
+                    let ty = self.check_expr(expr)?;
+                    self.inference
+                        .unify(ty, Inferred::from(&func.return_type), expr.span())?;
+                },
+            }
         }
-
-        match body.last() {
-            Some(TypedStatement::Returns(expr)) => {
-                Self::expect_type(&expr.ty, &func.return_type, expr.span)?;
-            },
-            _ => return Err(TypeError::MissingReturn { span: func.span }),
+        self.scopes.pop();
+        if !matches!(func.body.last(), Some(ast::Statement::Returns(_))) {
+            return Err(TypeError::MissingReturn { span: func.span });
         }
-
-        self.env.pop_scope();
-
-        let params = func
-            .params
-            .iter()
-            .map(|p| TypedParam {
-                name: p.name.clone(),
-                span: p.span,
-                ty: p.ty.clone(),
-            })
-            .collect();
-
-        Ok(TypedFunction {
-            name: func.name.clone(),
-            body,
-            is_public: func.is_public,
-            params,
-            return_type: func.return_type.clone(),
-            span: func.span,
-        })
+        Ok(())
     }
 
-    /// Checks a top-level value declaration.
-    fn check_top_value(&mut self, decl: &ast::ValueDecl) -> Result<TypedValueDecl, TypeError> {
-        let value = self.check_expr(&decl.value, None)?;
-        let ty = value.ty.clone();
-        self.env.define(decl.name.clone(), ty.clone());
-        Ok(TypedValueDecl {
-            name: decl.name.clone(),
-            is_public: decl.is_public,
-            span: decl.span,
-            ty,
-            value,
-        })
-    }
-
-    /// Checks a statement within a function body.
-    fn check_statement(&mut self, stmt: &ast::Statement, ret_ty: &Type) -> Result<TypedStatement, TypeError> {
-        match stmt {
-            ast::Statement::Value(v) => {
-                let value = self.check_expr(&v.value, None)?;
-                let ty = value.ty.clone();
-                self.env.define(v.name.clone(), ty.clone());
-                Ok(TypedStatement::Value(TypedValueDecl {
-                    name: v.name.clone(),
-                    is_public: v.is_public,
-                    span: v.span,
-                    ty,
-                    value,
-                }))
-            },
-            ast::Statement::Returns(expr) => {
-                let typed = self.check_expr(expr, Some(ret_ty))?;
-                Ok(TypedStatement::Returns(typed))
-            },
-        }
-    }
-
-    // ---------------------------------------------------------------------------
-    // Expression Checking
-    // ---------------------------------------------------------------------------
-
-    /// Checks an expression, optionally with an expected type for inference.
-    fn check_expr(&mut self, expr: &ast::Expression, expected: Option<&Type>) -> Result<TypedExpr, TypeError> {
-        match expr {
-            ast::Expression::IntLit(v, span) => Ok(TypedExpr {
-                kind: TypedExprKind::IntLit(*v),
-                span: *span,
-                ty: Type::Int,
-            }),
-            ast::Expression::BoolLit(v, span) => Ok(TypedExpr {
-                kind: TypedExprKind::BoolLit(*v),
-                span: *span,
-                ty: Type::Bool,
-            }),
-            ast::Expression::StringLit(s, span) => Ok(TypedExpr {
-                kind: TypedExprKind::StringLit(s.clone()),
-                span: *span,
-                ty: Type::Str,
-            }),
-            ast::Expression::Identifier(name, span) => {
-                let ty = self.env.lookup(name).cloned().ok_or_else(|| TypeError::UndefinedVar {
+    /// Checks the children in source order before recording this node's type.
+    fn check_expr(&mut self, expr: &'a ast::Expression) -> Result<Inferred, TypeError> {
+        use ast::Expression;
+        let ty = match expr {
+            Expression::IntLit(..) => Inferred::from(&Type::Int),
+            Expression::BoolLit(..) => Inferred::from(&Type::Bool),
+            Expression::StringLit(..) => Inferred::from(&Type::Str),
+            Expression::Identifier(name, span) => self
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(name.as_str()).copied())
+                .ok_or_else(|| TypeError::UndefinedVar {
                     span: *span,
                     name: name.clone(),
-                })?;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Identifier(name.clone()),
-                    span: *span,
-                    ty,
-                })
+                })?,
+            Expression::BinaryOp(left, op, right, span) => {
+                let lhs = self.check_expr(left)?;
+                let rhs = self.check_expr(right)?;
+                let int = Inferred::from(&Type::Int);
+                let bool_ty = Inferred::from(&Type::Bool);
+                match op {
+                    BinOp::Eq | BinOp::Ne => {
+                        self.inference.unify(rhs, lhs, *span)?;
+                        bool_ty
+                    },
+                    BinOp::And | BinOp::Or => {
+                        self.inference.unify(lhs, bool_ty, left.span())?;
+                        self.inference.unify(rhs, bool_ty, right.span())?;
+                        bool_ty
+                    },
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::Le
+                    | BinOp::Ge => {
+                        self.inference.unify(lhs, int, left.span())?;
+                        self.inference.unify(rhs, int, right.span())?;
+                        if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) {
+                            bool_ty
+                        } else {
+                            int
+                        }
+                    },
+                }
             },
-            ast::Expression::BinaryOp(left, op, right, span) => {
-                let l = self.check_expr(left, None)?;
-                let r = self.check_expr(right, None)?;
-                let ty = Self::check_binop(*op, &l.ty, &r.ty, *span)?;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::BinaryOp(Box::new(l), *op, Box::new(r)),
-                    span: *span,
-                    ty,
-                })
+            Expression::Call(name, args, span) => self.check_call(None, name, args, *span)?,
+            Expression::QualifiedCall(module, name, args, span) => self.check_call(Some(module), name, args, *span)?,
+            Expression::QualifiedIdentifier(module, name, span) => {
+                let api = self.imported_module(module, *span)?;
+                let (_, ty) = api
+                    .values
+                    .iter()
+                    .find(|(id, _)| id == name)
+                    .ok_or_else(|| TypeError::UndefinedVar {
+                        span: *span,
+                        name: format!("{module}.{name}"),
+                    })?;
+                Inferred::from(ty)
             },
-            ast::Expression::Call(name, args, span) => self.check_call(name, args, *span),
-            ast::Expression::QualifiedCall(module, name, args, span) => {
-                self.check_qualified_call(module, name, args, *span)
+            Expression::Match(scrutinee, arms, span) => {
+                let input = self.check_expr(scrutinee)?;
+                let mut result = None;
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    self.bind_pattern(&arm.pattern, input)?;
+                    let ty = self.check_expr(&arm.body)?;
+                    self.scopes.pop();
+                    if let Some(expected) = result {
+                        self.inference.unify(ty, expected, arm.body.span())?;
+                    } else {
+                        result = Some(ty);
+                    }
+                }
+                if !exhaustive(arms) {
+                    return Err(TypeError::NonExhaustiveMatch { span: *span });
+                }
+                result.ok_or(TypeError::NonExhaustiveMatch { span: *span })?
             },
-            ast::Expression::QualifiedIdentifier(module, name, span) => {
-                self.check_qualified_identifier(module, name, *span)
+            Expression::Cons(head, tail, _) => {
+                let list = self.check_expr(head)?.list();
+                let actual = self.check_expr(tail)?;
+                self.inference.unify(actual, list, tail.span())?;
+                list
             },
-            ast::Expression::Match(scrutinee, arms, span) => self.check_match(scrutinee, arms, *span, expected),
-            ast::Expression::Cons(head, tail, span) => self.check_cons(head, tail, *span),
-            ast::Expression::Nil(span) => {
-                let ty = match expected {
-                    Some(t @ Type::List(_)) => t.clone(),
-                    _ => Type::List(Box::new(Type::Int)),
-                };
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Nil,
-                    span: *span,
-                    ty,
-                })
-            },
-        }
+            Expression::Nil(_) => self.inference.fresh().list(),
+        };
+        self.annotations.push_back(ty);
+        Ok(ty)
     }
 
-    /// Checks a function call expression.
-    fn check_call(&mut self, name: &str, args: &[ast::Expression], span: Span) -> Result<TypedExpr, TypeError> {
-        let sig = self
-            .env
-            .functions
+    /// Resolves only modules explicitly imported by this program.
+    fn imported_module(&self, name: &str, span: Span) -> Result<&'a crate::module::ModuleApi, TypeError> {
+        let declared = self
+            .imports
+            .iter()
+            .any(|i| matches!(i, Import::SynapseModule(n) if n == name));
+        self.modules
             .get(name)
-            .cloned()
-            .ok_or_else(|| TypeError::UndefinedFn {
+            .filter(|_| declared)
+            .ok_or_else(|| TypeError::UnknownModule {
                 span,
                 name: name.to_owned(),
-            })?;
+            })
+    }
 
-        if args.len() != sig.params.len() {
+    /// Resolves a call without cloning a module API or its parameters.
+    fn check_call(
+        &mut self,
+        module: Option<&str>,
+        name: &str,
+        args: &'a [ast::Expression],
+        span: Span,
+    ) -> Result<Inferred, TypeError> {
+        let missing = |module: &str| TypeError::UnknownModuleFunction {
+            span,
+            module: module.to_owned(),
+            function: name.to_owned(),
+        };
+        if let Some(module) = module {
+            if module != "builtins" {
+                let api = self.imported_module(module, span)?;
+                let sig = api
+                    .functions
+                    .iter()
+                    .find(|f| f.name == name)
+                    .ok_or_else(|| missing(module))?;
+                self.check_args(Some(module), name, args, sig.params.iter().map(|(_, ty)| ty), span)?;
+                return Ok(Inferred::from(&sig.return_type));
+            }
+            if !self.imports.contains(&Import::Builtins) {
+                return Err(TypeError::UnknownModule {
+                    name: module.to_owned(),
+                    span,
+                });
+            }
+        } else if let Some(&func) = self.functions.get(name) {
+            self.check_args(None, name, args, func.params.iter().map(|p| &p.ty), span)?;
+            return Ok(Inferred::from(&func.return_type));
+        }
+        if self.imports.contains(&Import::Builtins) {
+            if let Some((params, result)) = builtin(name) {
+                self.check_args(module, name, args, params.iter(), span)?;
+                return Ok(Inferred::from(&result));
+            }
+        }
+        Err(module.map_or_else(
+            || TypeError::UndefinedFn {
+                span,
+                name: name.to_owned(),
+            },
+            missing,
+        ))
+    }
+
+    /// Checks arguments in declaration order, including each list element type.
+    fn check_args<'b>(
+        &mut self,
+        module: Option<&str>,
+        name: &str,
+        args: &'a [ast::Expression],
+        params: impl ExactSizeIterator<Item = &'b Type>,
+        span: Span,
+    ) -> Result<(), TypeError> {
+        if args.len() != params.len() {
             return Err(TypeError::ArgCount {
                 span,
-                name: name.to_owned(),
-                expected: sig.params.len(),
+                name: module.map_or_else(|| name.to_owned(), |module| format!("{module}.{name}")),
+                expected: params.len(),
                 found: args.len(),
             });
         }
-
-        let mut typed_args = Vec::new();
-        for (arg, param_ty) in args.iter().zip(&sig.params) {
-            let typed = self.check_expr(arg, Some(param_ty))?;
-            Self::expect_type(&typed.ty, param_ty, typed.span)?;
-            typed_args.push(typed);
-        }
-
-        Ok(TypedExpr {
-            kind: TypedExprKind::Call(name.to_owned(), typed_args),
-            span,
-            ty: sig.return_type,
-        })
-    }
-
-    /// Validates that all synapse module imports reference known modules.
-    fn validate_module_imports(&self, program: &ast::Program) -> Result<(), TypeError> {
-        for import in &program.imports {
-            if let Import::SynapseModule(name) = import {
-                if !self.modules.contains_key(name) {
-                    return Err(TypeError::UnknownModule {
-                        span: Span {
-                            line: 1,
-                            column: 1,
-                            length: 0,
-                        },
-                        name: name.clone(),
-                    });
-                }
-            }
+        for (arg, param) in args.iter().zip(params) {
+            let actual = self.check_expr(arg)?;
+            self.inference.unify(actual, Inferred::from(param), arg.span())?;
         }
         Ok(())
     }
 
-    /// Checks a qualified function call (e.g., `builtins.print(x)` or `math.factorial(10)`).
-    fn check_qualified_call(
-        &mut self,
-        module: &str,
-        name: &str,
-        args: &[ast::Expression],
-        span: Span,
-    ) -> Result<TypedExpr, TypeError> {
-        if module == "builtins" {
-            let result = self.check_call(name, args, span)?;
-            return Ok(TypedExpr {
-                kind: TypedExprKind::QualifiedCall(
-                    module.to_owned(),
-                    name.to_owned(),
-                    match result.kind {
-                        TypedExprKind::Call(_, a) => a,
-                        _ => Vec::new(),
-                    },
-                ),
-                span,
-                ty: result.ty,
-            });
-        }
-
-        let api = self.modules.get(module).ok_or_else(|| TypeError::UnknownModule {
-            span,
-            name: module.to_owned(),
-        })?;
-
-        let sig = api
-            .functions
-            .iter()
-            .find(|f| f.name == name)
-            .ok_or_else(|| TypeError::UnknownModuleFunction {
-                span,
-                module: module.to_owned(),
-                function: name.to_owned(),
-            })?;
-
-        let param_types: Vec<Type> = sig.params.iter().map(|(_, ty)| ty.clone()).collect();
-        let return_type = sig.return_type.clone();
-
-        if args.len() != param_types.len() {
-            return Err(TypeError::ArgCount {
-                span,
-                name: format!("{module}.{name}"),
-                expected: param_types.len(),
-                found: args.len(),
-            });
-        }
-
-        let mut typed_args = Vec::new();
-        for (arg, param_ty) in args.iter().zip(&param_types) {
-            let typed = self.check_expr(arg, Some(param_ty))?;
-            Self::expect_type(&typed.ty, param_ty, typed.span)?;
-            typed_args.push(typed);
-        }
-
-        Ok(TypedExpr {
-            kind: TypedExprKind::QualifiedCall(module.to_owned(), name.to_owned(), typed_args),
-            span,
-            ty: return_type,
-        })
-    }
-
-    /// Checks a qualified identifier (e.g., `module.name`).
-    fn check_qualified_identifier(&self, module: &str, name: &str, span: Span) -> Result<TypedExpr, TypeError> {
-        if self.modules.contains_key(module) {
-            return Err(TypeError::UndefinedVar {
-                span,
-                name: format!("{module}.{name}"),
-            });
-        }
-        Err(TypeError::UndefinedVar {
-            span,
-            name: format!("{module}.{name}"),
-        })
-    }
-
-    /// Checks a match expression.
-    fn check_match(
-        &mut self,
-        scrutinee: &ast::Expression,
-        arms: &[ast::MatchArm],
-        span: Span,
-        expected: Option<&Type>,
-    ) -> Result<TypedExpr, TypeError> {
-        let typed_scrutinee = self.check_expr(scrutinee, None)?;
-        let scrutinee_ty = typed_scrutinee.ty.clone();
-
-        let mut typed_arms = Vec::new();
-        let mut result_ty: Option<Type> = None;
-
-        for arm in arms {
-            self.env.push_scope();
-            self.bind_pattern(&arm.pattern, &scrutinee_ty)?;
-            let body = self.check_expr(&arm.body, expected.or(result_ty.as_ref()))?;
-
-            match &result_ty {
-                None => result_ty = Some(body.ty.clone()),
-                Some(t) => Self::expect_type(&body.ty, t, body.span)?,
-            }
-
-            self.env.pop_scope();
-            typed_arms.push(TypedMatchArm {
-                body,
-                pattern: arm.pattern.clone(),
-                span: arm.span,
-            });
-        }
-
-        let ty = result_ty.unwrap_or(Type::Int);
-        Ok(TypedExpr {
-            kind: TypedExprKind::Match(Box::new(typed_scrutinee), typed_arms),
-            span,
-            ty,
-        })
-    }
-
-    /// Checks a Cons expression.
-    fn check_cons(
-        &mut self,
-        head: &ast::Expression,
-        tail: &ast::Expression,
-        span: Span,
-    ) -> Result<TypedExpr, TypeError> {
-        let typed_head = self.check_expr(head, None)?;
-        let expected_tail = Type::List(Box::new(typed_head.ty.clone()));
-        let typed_tail = self.check_expr(tail, Some(&expected_tail))?;
-
-        if !Self::types_compatible(&typed_tail.ty, &expected_tail) {
-            return Err(TypeError::Mismatch {
-                span: typed_tail.span,
-                expected: expected_tail,
-                found: typed_tail.ty.clone(),
-            });
-        }
-
-        let ty = Type::List(Box::new(typed_head.ty.clone()));
-        Ok(TypedExpr {
-            kind: TypedExprKind::Cons(Box::new(typed_head), Box::new(typed_tail)),
-            span,
-            ty,
-        })
-    }
-
-    /// Binds pattern variables into the current scope.
-    fn bind_pattern(&mut self, pattern: &Pattern, ty: &Type) -> Result<(), TypeError> {
+    /// Checks nested destructuring and introduces only the current arm's bindings.
+    fn bind_pattern(&mut self, pattern: &'a Pattern, ty: Inferred) -> Result<(), TypeError> {
         match pattern {
-            Pattern::Identifier(name, _) => {
-                self.env.define(name.clone(), ty.clone());
-            },
-            Pattern::Cons(head, tail, _) => {
-                if let Type::List(elem_ty) = ty {
-                    self.bind_pattern(head, elem_ty)?;
+            Pattern::Identifier(name, span) => self.bind(name, ty, *span),
+            Pattern::Wildcard(_) => Ok(()),
+            Pattern::IntLit(_, span) => self.inference.unify(Inferred::from(&Type::Int), ty, *span),
+            Pattern::BoolLit(_, span) => self.inference.unify(Inferred::from(&Type::Bool), ty, *span),
+            Pattern::StringLit(_, span) => self.inference.unify(Inferred::from(&Type::Str), ty, *span),
+            Pattern::Cons(_, _, span) | Pattern::Nil(span) => {
+                let elem = self.inference.fresh();
+                self.inference.unify(elem.list(), ty, *span)?;
+                if let Pattern::Cons(head, tail, _) = pattern {
+                    self.bind_pattern(head, elem)?;
                     self.bind_pattern(tail, ty)?;
                 }
-            },
-            Pattern::Wildcard(_)
-            | Pattern::Nil(_)
-            | Pattern::IntLit(..)
-            | Pattern::BoolLit(..)
-            | Pattern::StringLit(..) => {},
-        }
-        Ok(())
-    }
-
-    // ---------------------------------------------------------------------------
-    // Type Utilities
-    // ---------------------------------------------------------------------------
-
-    /// Checks a binary operation and returns its result type.
-    fn check_binop(op: BinOp, left: &Type, right: &Type, span: Span) -> Result<Type, TypeError> {
-        match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                Self::expect_type(left, &Type::Int, span)?;
-                Self::expect_type(right, &Type::Int, span)?;
-                Ok(Type::Int)
-            },
-            BinOp::Eq | BinOp::Ne => {
-                Self::expect_type(right, left, span)?;
-                Ok(Type::Bool)
-            },
-            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
-                Self::expect_type(left, &Type::Int, span)?;
-                Self::expect_type(right, &Type::Int, span)?;
-                Ok(Type::Bool)
-            },
-            BinOp::And | BinOp::Or => {
-                Self::expect_type(left, &Type::Bool, span)?;
-                Self::expect_type(right, &Type::Bool, span)?;
-                Ok(Type::Bool)
+                Ok(())
             },
         }
     }
 
-    /// Asserts that `actual` matches `expected`, returning an error otherwise.
-    fn expect_type(actual: &Type, expected: &Type, span: Span) -> Result<(), TypeError> {
-        if Self::types_compatible(actual, expected) {
-            Ok(())
-        } else {
-            Err(TypeError::Mismatch {
-                span,
-                expected: expected.clone(),
-                found: actual.clone(),
-            })
+    /// Attaches resolved types to a declaration after all constraints are known.
+    fn annotate_declaration(&mut self, decl: &ast::Declaration) -> TypedDeclaration {
+        match decl {
+            ast::Declaration::Value(v) => TypedDeclaration::Value(self.annotate_value(v)),
+            ast::Declaration::Function(f) => TypedDeclaration::Function(TypedFunction {
+                name: f.name.clone(),
+                is_public: f.is_public,
+                params: f
+                    .params
+                    .iter()
+                    .map(|p| TypedParam {
+                        name: p.name.clone(),
+                        span: p.span,
+                        ty: p.ty.clone(),
+                    })
+                    .collect(),
+                return_type: f.return_type.clone(),
+                body: f
+                    .body
+                    .iter()
+                    .map(|stmt| match stmt {
+                        ast::Statement::Value(v) => TypedStatement::Value(self.annotate_value(v)),
+                        ast::Statement::Returns(expr) => TypedStatement::Returns(self.annotate_expr(expr)),
+                    })
+                    .collect(),
+                span: f.span,
+            }),
         }
     }
 
-    /// Two types are compatible if they are equal, or if either is a List
-    /// containing the default element type (for Nil inference).
-    fn types_compatible(a: &Type, b: &Type) -> bool {
-        if a == b {
-            return true;
+    /// Gives the value and its initializer the same resolved type.
+    fn annotate_value(&mut self, v: &ast::ValueDecl) -> TypedValueDecl {
+        let value = self.annotate_expr(&v.value);
+        TypedValueDecl {
+            name: v.name.clone(),
+            is_public: v.is_public,
+            span: v.span,
+            ty: value.ty.clone(),
+            value,
         }
-        matches!((a, b), (Type::List(_), Type::List(_)))
     }
+
+    /// Traverses expressions in the same postorder as `check_expr`.
+    fn annotate_expr(&mut self, expr: &ast::Expression) -> TypedExpr {
+        use ast::Expression;
+        let kind = match expr {
+            Expression::IntLit(v, _) => TypedExprKind::IntLit(*v),
+            Expression::BoolLit(v, _) => TypedExprKind::BoolLit(*v),
+            Expression::StringLit(v, _) => TypedExprKind::StringLit(v.clone()),
+            Expression::Identifier(name, _) => TypedExprKind::Identifier(name.clone()),
+            Expression::BinaryOp(l, op, r, _) => {
+                TypedExprKind::BinaryOp(Box::new(self.annotate_expr(l)), *op, Box::new(self.annotate_expr(r)))
+            },
+            Expression::Call(name, args, _) => {
+                TypedExprKind::Call(name.clone(), args.iter().map(|a| self.annotate_expr(a)).collect())
+            },
+            Expression::QualifiedCall(module, name, args, _) => TypedExprKind::QualifiedCall(
+                module.clone(),
+                name.clone(),
+                args.iter().map(|a| self.annotate_expr(a)).collect(),
+            ),
+            Expression::QualifiedIdentifier(module, name, _) => {
+                TypedExprKind::QualifiedIdentifier(module.clone(), name.clone())
+            },
+            Expression::Match(scrutinee, arms, _) => TypedExprKind::Match(
+                Box::new(self.annotate_expr(scrutinee)),
+                arms.iter()
+                    .map(|arm| TypedMatchArm {
+                        body: self.annotate_expr(&arm.body),
+                        pattern: arm.pattern.clone(),
+                        span: arm.span,
+                    })
+                    .collect(),
+            ),
+            Expression::Cons(head, tail, _) => {
+                TypedExprKind::Cons(Box::new(self.annotate_expr(head)), Box::new(self.annotate_expr(tail)))
+            },
+            Expression::Nil(_) => TypedExprKind::Nil,
+        };
+        let ty = self
+            .inference
+            .concrete(self.annotations.pop_front().expect("one annotation per expression"));
+        TypedExpr {
+            kind,
+            ty,
+            span: expr.span(),
+        }
+    }
+}
+
+/// Determines whether every value has a matching arm. Only Bool and List
+/// have finite sets of constructors. Other types need an unrestricted arm.
+fn exhaustive(arms: &[ast::MatchArm]) -> bool {
+    if arms.iter().any(|arm| unrestricted(&arm.pattern)) {
+        return true;
+    }
+    covers(&arms.iter().map(|arm| vec![&arm.pattern]).collect::<Vec<_>>())
+}
+
+/// Matches any value of the scrutinee type.
+fn unrestricted(pattern: &Pattern) -> bool {
+    matches!(pattern, Pattern::Wildcard(_) | Pattern::Identifier(..))
+}
+
+/// Checks one column of a pattern matrix, maintaining correlations between
+/// list heads and tails. A Cons expands into two columns, while Nil and
+/// boolean literals consume the column. An unrestricted row covers both.
+fn covers(rows: &[Vec<&Pattern>]) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    if rows.iter().any(|row| row.iter().all(|p| unrestricted(p))) {
+        return true;
+    }
+
+    let mut defaults = Vec::new();
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let mut lists = false;
+    for row in rows {
+        let (pattern, rest) = row.split_last().unwrap();
+        match pattern {
+            Pattern::Identifier(..) | Pattern::Wildcard(_) => defaults.push(rest.to_vec()),
+            Pattern::Nil(_) | Pattern::BoolLit(false, _) => first.push(rest.to_vec()),
+            Pattern::BoolLit(true, _) => second.push(rest.to_vec()),
+            Pattern::Cons(head, tail, _) => {
+                lists = true;
+                let mut parts = rest.to_vec();
+                parts.push(tail);
+                parts.push(head);
+                second.push(parts);
+            },
+            Pattern::StringLit(..) | Pattern::IntLit(..) => {},
+        }
+    }
+
+    // When any constructor is absent, defaults alone must cover its inputs.
+    if first.is_empty() || second.is_empty() {
+        return covers(&defaults);
+    }
+    // If the unrestricted rows cover the remaining columns, specializing
+    // them again for both constructors would repeat the same proof.
+    if !defaults.is_empty() && covers(&defaults) {
+        return true;
+    }
+    first.extend_from_slice(&defaults);
+    if !covers(&first) {
+        return false;
+    }
+    if lists {
+        let wildcard = &Pattern::Wildcard(Span {
+            line: 0,
+            column: 0,
+            length: 0,
+        });
+        for row in &mut defaults {
+            row.extend([wildcard, wildcard]);
+        }
+    }
+    second.extend(defaults);
+    covers(&second)
 }
 
 // ---------------------------------------------------------------------------
@@ -665,6 +762,172 @@ mod tests {
     #[test]
     fn list_cons_type() {
         check_ok("function f() -> List<Int>\n  returns Cons(1, Cons(2, Nil))\n");
+    }
+
+    #[test]
+    fn rejects_inconsistent_list_elements_and_recursive_types() {
+        for src in [
+            "value x = Cons(1, Cons(true, Nil))",
+            "function f() -> List<Int>\n  returns Cons(false, Nil)",
+            "function f(List<Bool> bs) -> Bool\n  returns bs == Cons(1, Nil)",
+            "function f(List<Int> xs) -> Int\n  returns 0\nvalue x = f(Cons(true, Nil))",
+            "value x = match true\n  when true -> Cons(1, Nil)\n  otherwise -> Cons(false, Nil)",
+            "value xs = Nil\nvalue ys = Cons(xs, xs)",
+            "value xs = Nil\nvalue a = Cons(true, xs)\nvalue b = Cons(1, xs)",
+        ] {
+            assert!(matches!(check_err(src), TypeError::Mismatch { .. }), "{src}");
+        }
+    }
+
+    #[test]
+    fn infers_nested_empty_lists_from_uses_and_siblings() {
+        let typed = check_ok("value xs = Nil\nvalue ys = Cons(xs, Cons(Cons(true, Nil), Nil))");
+        let [TypedDeclaration::Value(xs), TypedDeclaration::Value(ys)] = typed.declarations.as_slice() else {
+            panic!("expected two values");
+        };
+        assert_eq!(xs.ty, Type::List(Box::new(Type::Bool)));
+        assert_eq!(ys.ty, Type::List(Box::new(xs.ty.clone())));
+        let TypedExprKind::Cons(head, tail) = &ys.value.kind else {
+            panic!("expected Cons")
+        };
+        assert_eq!(head.ty, xs.ty);
+        assert_eq!(tail.ty, ys.ty);
+        check_ok("function f() -> List<List<Bool>>\n  returns Cons(Nil, Cons(Cons(true, Nil), Nil))");
+        check_ok("value xs = match true\n  when false -> Nil\n  otherwise -> Cons(\"x\", Nil)\nvalue eq = Nil == xs");
+    }
+
+    #[test]
+    fn resolves_aliased_empty_lists_and_retains_their_depth() {
+        let typed = check_ok(
+            "value a = Nil\nvalue b = Nil\nvalue c = Nil\nvalue d = a == b\nvalue e = b == c\nfunction f() -> List<List<String>>\n  returns a",
+        );
+        let list = Type::List(Box::new(Type::List(Box::new(Type::Str))));
+        for decl in &typed.declarations[..3] {
+            let TypedDeclaration::Value(v) = decl else {
+                panic!("expected a value")
+            };
+            assert_eq!(v.ty, list);
+        }
+    }
+
+    #[test]
+    fn rejects_incompatible_patterns_at_their_source_location() {
+        for (ty, pattern) in [
+            ("Bool", "1"),
+            ("Int", "true"),
+            ("Int", "\"x\""),
+            ("Int", "Nil"),
+            ("String", "Cons(_, _)"),
+            ("List<Int>", "Cons(false, _)"),
+            ("List<Int>", "Cons(1, 2)"),
+            ("List<List<Bool>>", "Cons(Cons(0, _), _)"),
+        ] {
+            let src =
+                format!("function f({ty} x) -> Int\n  returns match x\n    when {pattern} -> 1\n    otherwise -> 0");
+            assert!(
+                matches!(
+                    check_err(&src),
+                    TypeError::Mismatch {
+                        span: Span { line: 3, .. },
+                        ..
+                    }
+                ),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn exhaustiveness_checks_boolean_and_nested_list_combinations() {
+        let complete = "value x = match true\n  when true -> 1\n  when false -> 0";
+        check_ok(complete);
+        let src = "function f(List<Bool> xs) -> Int\n  returns match xs\n    when Nil -> 0\n    when Cons(true, Nil) -> 1\n    when Cons(false, Nil) -> 2\n    when Cons(_, Cons(_, _)) -> 3";
+        check_ok(src);
+        let partial = src.replace("    when Cons(false, Nil) -> 2\n", "");
+        for case in [
+            "value x = match true\n  when true -> 1",
+            "value x = match 1\n  when 1 -> 0",
+            "value x = match Nil\n  when Nil -> 1",
+            &partial,
+        ] {
+            assert!(
+                matches!(check_err(case), TypeError::NonExhaustiveMatch { .. }),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_patterns_can_be_covered_by_their_unrestricted_rows() {
+        let mut source = "function f(List<Bool> xs) -> Int\n  returns match xs\n".to_owned();
+        for index in 0..=14 {
+            let prefix = "Cons(_, ".repeat(index);
+            let end = ")".repeat(index);
+            source.push_str(&format!("    when {prefix}Nil{end} -> 0\n"));
+            if index == 14 {
+                break;
+            }
+            for value in ["false", "true"] {
+                let tail = "Cons(_, ".repeat(13 - index);
+                source.push_str(&format!(
+                    "    when {prefix}Cons({value}, {tail}Cons(false, _){} -> 0\n",
+                    ")".repeat(14)
+                ));
+            }
+        }
+        for value in ["false", "true"] {
+            source.push_str(&format!(
+                "    when {}Cons({value}, _){} -> 0\n",
+                "Cons(_, ".repeat(14),
+                ")".repeat(14)
+            ));
+        }
+        check_ok(&source);
+    }
+
+    #[test]
+    fn duplicate_bindings_and_list_entry_parameters_are_diagnosed() {
+        for src in [
+            "function f(Int x, Int x) -> Int\n  returns x",
+            "function f(List<Int> xs) -> Int\n  returns match xs\n    when Cons(x, x) -> 1\n    otherwise -> 0",
+            "value x = 1\nvalue x = 2",
+        ] {
+            assert!(matches!(check_err(src), TypeError::DuplicateBinding { .. }), "{src}");
+        }
+        check_ok("function f(Int x) -> Int\n  value x = x + 1\n  returns x");
+        let err = check_err("function main(List<Int> xs) -> List<Int>\n  returns xs");
+        assert!(matches!(err, TypeError::UnsupportedMainParam { .. }));
+    }
+
+    #[test]
+    fn builtin_qualifier_cannot_reach_a_local_function() {
+        let src = "function fallback() -> Int\n  returns 1\nvalue x = builtins.fallback()";
+        assert!(matches!(check_err(src), TypeError::UnknownModule { .. }));
+        let imported = format!("import builtins\n{src}");
+        assert!(matches!(check_err(&imported), TypeError::UnknownModuleFunction { .. }));
+    }
+
+    #[test]
+    fn module_qualification_requires_import_and_public_access() {
+        let math = check_ok("pub value answer = 42\nvalue secret = 9\npub function f() -> Int\n  returns answer");
+        let modules = ModuleMap::from([("math".to_owned(), crate::module::extract_api("math", &math))]);
+        let run = |src: &str| crate::compile_check_with_modules(src, &modules);
+        run("import math\nvalue x = math.answer + math.f()").unwrap();
+        for src in [
+            "value x = math.f()",
+            "value x = math.answer",
+            "import math\nvalue x = math.secret",
+        ] {
+            assert!(run(src).is_err(), "{src}");
+        }
+        let err = check_err("import builtins\n\nimport missing\nvalue x = 1");
+        assert!(matches!(
+            err,
+            TypeError::UnknownModule {
+                span: Span { line: 3, column: 1, .. },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -752,6 +1015,7 @@ mod tests {
             "math".to_owned(),
             ModuleApi {
                 name: "math".to_owned(),
+                values: vec![],
                 functions: vec![crate::module::FunctionSig {
                     name: "factorial".to_owned(),
                     params: vec![("n".to_owned(), Type::Int)],
@@ -786,6 +1050,7 @@ mod tests {
             "math".to_owned(),
             ModuleApi {
                 name: "math".to_owned(),
+                values: vec![],
                 functions: vec![],
             },
         );
@@ -808,6 +1073,7 @@ mod tests {
             "math".to_owned(),
             ModuleApi {
                 name: "math".to_owned(),
+                values: vec![],
                 functions: vec![crate::module::FunctionSig {
                     name: "add".to_owned(),
                     params: vec![("a".to_owned(), Type::Int), ("b".to_owned(), Type::Int)],
@@ -833,6 +1099,7 @@ mod tests {
             "math".to_owned(),
             ModuleApi {
                 name: "math".to_owned(),
+                values: vec![],
                 functions: vec![crate::module::FunctionSig {
                     name: "add".to_owned(),
                     params: vec![("a".to_owned(), Type::Int), ("b".to_owned(), Type::Int)],

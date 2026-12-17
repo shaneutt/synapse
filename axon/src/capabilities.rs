@@ -113,6 +113,7 @@ fn resolve_import(dir: &Path, name: &str, path: Option<&str>) -> Result<ModuleAp
 /// Returns the built-in synapse API (print, `http_get`, concat).
 fn builtin_api(name: &str) -> ModuleApi {
     ModuleApi {
+        values: vec![],
         name: name.to_owned(),
         functions: vec![
             FunctionSig {
@@ -137,6 +138,7 @@ fn builtin_api(name: &str) -> ModuleApi {
 /// Returns an empty API for capabilities whose API is not yet available.
 fn empty_api(name: &str) -> ModuleApi {
     ModuleApi {
+        values: vec![],
         name: name.to_owned(),
         functions: vec![],
     }
@@ -176,6 +178,7 @@ fn resolve_rust_module(dir: &Path, name: &str, path: &str) -> Result<ModuleApi, 
 
     let functions = extract_rust_pub_fns(&source);
     Ok(ModuleApi {
+        values: vec![],
         name: name.to_owned(),
         functions,
     })
