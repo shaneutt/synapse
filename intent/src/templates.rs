@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::ast::Capability;
 
 /// Attempts to match a capability's intent phrase to a known template
@@ -19,110 +21,94 @@ use crate::ast::Capability;
 /// };
 /// let code = expand_capability(&cap).unwrap();
 /// assert!(code.contains("function factorial"));
+/// let mut novel = cap.clone();
+/// novel.intent = "determine the result".to_owned();
+/// assert!(expand_capability(&novel).is_none());
+/// novel.intent = "compute Fibonacci".to_owned();
+/// let fib = expand_capability(&novel).unwrap();
+/// assert!(fib.contains("previous + current"));
+/// assert!(cortex::compile_check(&fib).is_ok());
+/// novel.inputs.clear();
+/// assert!(expand_capability(&novel).is_none());
 /// ```
 pub fn expand_capability(cap: &Capability) -> Option<String> {
-    let intent = cap.intent.to_lowercase();
-    tracing::debug!(
-        name = %cap.name,
-        intent = %intent,
-        "matching intent to template"
-    );
+    expand_with_names(cap, &HashSet::new())
+}
 
-    if matches_factorial(&intent) {
-        return Some(emit_factorial(cap));
-    }
-    if matches_fibonacci(&intent) {
-        return Some(emit_fibonacci(cap));
-    }
-    if matches_sum(&intent) {
-        return Some(emit_sum(cap));
-    }
-    if matches_length(&intent) {
-        return Some(emit_length(cap));
-    }
-    if matches_reverse(&intent) {
-        return Some(emit_reverse(cap));
-    }
-    if matches_map(&intent) {
-        return Some(emit_map(cap));
-    }
-    if matches_filter(&intent) {
-        return Some(emit_filter(cap));
-    }
-    if matches_gcd(&intent) {
-        return Some(emit_gcd(cap));
-    }
-    if matches_power(&intent) {
-        return Some(emit_power(cap));
-    }
-    if matches_max(&intent) {
-        return Some(emit_max(cap));
-    }
-    if matches_min(&intent) {
-        return Some(emit_min(cap));
-    }
+/// Uses only whole keywords and templates implementing the declared signature.
+/// The caller reserves all user declarations before assigning helper names.
+pub(crate) fn expand_with_names(cap: &Capability, reserved: &HashSet<&str>) -> Option<String> {
+    let phrase = cap.intent.to_ascii_lowercase();
+    let words = phrase
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty());
+    let has = |keyword: &str| words.clone().any(|word| word == keyword);
+    let output = |ty: &str| cap.output.as_deref().is_none_or(|declared| declared == ty);
 
-    tracing::info!(name = %cap.name, "no template matched");
+    match cap.inputs.as_slice() {
+        [input] if input.ty == "Int" && output("Int") => {
+            if has("factorial") {
+                return Some(emit_factorial(cap));
+            }
+            if has("fibonacci") || has("fib") {
+                return Some(emit_fibonacci(cap, &helper_name(cap, reserved)));
+            }
+        },
+        [a, b] if a.ty == "Int" && b.ty == "Int" && output("Int") => {
+            if has("gcd")
+                || words
+                    .clone()
+                    .zip(words.clone().skip(1))
+                    .any(|pair| pair == ("greatest", "common"))
+            {
+                return Some(emit_gcd(cap));
+            }
+            if has("power") || has("exponent") {
+                return Some(emit_power(cap));
+            }
+        },
+        [input] if input.ty.starts_with("List<") && input.ty.ends_with('>') => {
+            if input.ty == "List<Int>" && output("Int") {
+                if has("sum") {
+                    return Some(emit_sum(cap));
+                }
+                if has("maximum") || has("max") {
+                    return Some(emit_max(cap, &helper_name(cap, reserved)));
+                }
+                if has("minimum") || has("min") {
+                    return Some(emit_min(cap, &helper_name(cap, reserved)));
+                }
+            }
+            if output("Int") && (has("length") || has("count")) {
+                return Some(emit_length(cap));
+            }
+            if output(&input.ty) {
+                if has("reverse") {
+                    return Some(emit_reverse(cap, &helper_name(cap, reserved)));
+                }
+                if input.ty == "List<Int>" {
+                    if has("map") {
+                        return Some(emit_map(cap));
+                    }
+                    if has("filter") {
+                        return Some(emit_filter(cap));
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
     None
 }
 
-// ---------------------------------------------------------------------------
-// Intent Matchers
-// ---------------------------------------------------------------------------
-
-/// Matches "factorial" intents.
-fn matches_factorial(intent: &str) -> bool {
-    intent.contains("factorial")
-}
-
-/// Matches "fibonacci" intents.
-fn matches_fibonacci(intent: &str) -> bool {
-    intent.contains("fibonacci") || intent.contains("fib")
-}
-
-/// Matches "sum" intents.
-fn matches_sum(intent: &str) -> bool {
-    intent.contains("sum")
-}
-
-/// Matches "length" intents.
-fn matches_length(intent: &str) -> bool {
-    intent.contains("length") || intent.contains("count")
-}
-
-/// Matches "reverse" intents.
-fn matches_reverse(intent: &str) -> bool {
-    intent.contains("reverse")
-}
-
-/// Matches "map" intents.
-fn matches_map(intent: &str) -> bool {
-    intent.contains("map")
-}
-
-/// Matches "filter" intents.
-fn matches_filter(intent: &str) -> bool {
-    intent.contains("filter")
-}
-
-/// Matches "gcd" or "greatest common divisor" intents.
-fn matches_gcd(intent: &str) -> bool {
-    intent.contains("gcd") || intent.contains("greatest common")
-}
-
-/// Matches "power" or "exponent" intents.
-fn matches_power(intent: &str) -> bool {
-    intent.contains("power") || intent.contains("exponent")
-}
-
-/// Matches "maximum" or "max" intents.
-fn matches_max(intent: &str) -> bool {
-    (intent.contains("max") || intent.contains("maximum")) && !intent.contains("min")
-}
-
-/// Matches "minimum" or "min" intents.
-fn matches_min(intent: &str) -> bool {
-    intent.contains("min") || intent.contains("minimum")
+/// The suffix keeps helpers for distinct capabilities disjoint. Append a
+/// digit on collision with a capability, a pipeline or its input binding.
+fn helper_name(cap: &Capability, reserved: &HashSet<&str>) -> String {
+    let mut helper = format!("{}_helper", cap.name);
+    while reserved.contains(helper.as_str()) || cap.inputs.iter().any(|param| param.name == helper) {
+        helper.push('0');
+    }
+    helper
 }
 
 // ---------------------------------------------------------------------------
@@ -142,17 +128,22 @@ fn emit_factorial(cap: &Capability) -> String {
     )
 }
 
-/// Emits a double-recursive fibonacci function.
-fn emit_fibonacci(cap: &Capability) -> String {
+/// Emits one recursive step per index. Stopping when one step remains
+/// avoids computing F(93) for the largest representable input, 92.
+fn emit_fibonacci(cap: &Capability, helper: &str) -> String {
     let name = &cap.name;
     let param = first_param_name(cap);
-    let ret = output_type(cap);
     format!(
-        "function {name}({ret} {param}) -> {ret}\n  \
-         returns match {param}\n    \
-         when 0 -> 0\n    \
-         when 1 -> 1\n    \
-         otherwise -> {name}({param} - 1) + {name}({param} - 2)\n"
+        "function {helper}(Int remaining, Int previous, Int current) -> Int\n  \
+         returns match remaining\n    \
+         when 0 -> previous\n    \
+         when 1 -> current\n    \
+         otherwise -> {helper}(remaining - 1, current, previous + current)\n\
+         \n\
+         function {name}(Int {param}) -> Int\n  \
+         returns match {param} < 0 || {param} > 92\n    \
+         when true -> 0 - 1\n    \
+         otherwise -> {helper}({param}, 0, 1)\n"
     )
 }
 
@@ -185,15 +176,14 @@ fn emit_length(cap: &Capability) -> String {
 }
 
 /// Emits a reverse function with an accumulator helper.
-fn emit_reverse(cap: &Capability) -> String {
+fn emit_reverse(cap: &Capability, helper: &str) -> String {
     let name = &cap.name;
     let param = first_param_name(cap);
     let input_ty = first_param_type(cap);
-    let helper = format!("{name}_helper");
     format!(
-        "function {helper}({input_ty} {param}, \
+        "function {helper}({input_ty} items, \
          {input_ty} acc) -> {input_ty}\n  \
-         returns match {param}\n    \
+         returns match items\n    \
          when Nil -> acc\n    \
          when Cons(x, rest) -> {helper}(rest, Cons(x, acc))\n\
          \n\
@@ -262,15 +252,14 @@ fn emit_power(cap: &Capability) -> String {
 }
 
 /// Emits a recursive list maximum function.
-fn emit_max(cap: &Capability) -> String {
+fn emit_max(cap: &Capability, helper: &str) -> String {
     let name = &cap.name;
     let param = first_param_name(cap);
     let input_ty = first_param_type(cap);
-    let helper = format!("{name}_helper");
     format!(
-        "function {helper}({input_ty} {param}, \
+        "function {helper}({input_ty} items, \
          Int best) -> Int\n  \
-         returns match {param}\n    \
+         returns match items\n    \
          when Nil -> best\n    \
          when Cons(x, rest) -> match x > best\n      \
          when true -> {helper}(rest, x)\n      \
@@ -284,15 +273,14 @@ fn emit_max(cap: &Capability) -> String {
 }
 
 /// Emits a recursive list minimum function.
-fn emit_min(cap: &Capability) -> String {
+fn emit_min(cap: &Capability, helper: &str) -> String {
     let name = &cap.name;
     let param = first_param_name(cap);
     let input_ty = first_param_type(cap);
-    let helper = format!("{name}_helper");
     format!(
-        "function {helper}({input_ty} {param}, \
+        "function {helper}({input_ty} items, \
          Int best) -> Int\n  \
-         returns match {param}\n    \
+         returns match items\n    \
          when Nil -> best\n    \
          when Cons(x, rest) -> match x > best\n      \
          when true -> {helper}(rest, best)\n      \
@@ -357,10 +345,37 @@ mod tests {
     fn fibonacci_template() {
         let cap = make_cap("fibonacci", vec![("Int", "n")], "Int", "compute nth fibonacci number");
         let code = expand_capability(&cap).unwrap();
-        assert!(
-            code.contains("fibonacci(n - 1) + fibonacci(n - 2)"),
-            "double recursion: {code}"
-        );
+        assert!(code.contains("fibonacci_helper(remaining - 1, current, previous + current)"));
+        assert_eq!(code.matches("fibonacci_helper(").count(), 3);
+    }
+
+    #[test]
+    fn templates_require_keywords_and_compatible_types_and_arity() {
+        for cap in [
+            make_cap("even", vec![("Int", "n")], "Bool", "determine if even"),
+            make_cap("unknown", vec![("List<Int>", "xs")], "Int", "determine the result"),
+            make_cap(
+                "weighted",
+                vec![("Int", "n"), ("Int", "weight")],
+                "Int",
+                "compute factorial",
+            ),
+            make_cap("f", vec![("Bool", "n")], "Int", "compute factorial"),
+            make_cap("g", vec![("List<Int>", "xs")], "Bool", "find maximum"),
+            make_cap("h", vec![("List<Bool>", "xs")], "List<Bool>", "map double"),
+        ] {
+            assert!(expand_capability(&cap).is_none(), "{cap:?}");
+        }
+        let cap = make_cap("flip", vec![("List<Bool>", "acc")], "List<Bool>", "reverse");
+        assert!(cortex::compile_check(&expand_capability(&cap).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn helper_names_avoid_user_declarations_and_parameters() {
+        let cap = make_cap("f", vec![("Int", "f_helper")], "Int", "compute fib");
+        let code = expand_with_names(&cap, &HashSet::from(["f_helper0"])).unwrap();
+        assert!(code.contains("function f_helper00("));
+        assert!(cortex::compile_check(&code).is_ok());
     }
 
     #[test]

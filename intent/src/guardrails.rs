@@ -62,8 +62,26 @@ pub fn validate_imports(synapse_source: &str, capabilities: &[CapabilityDef]) ->
         return Ok(());
     };
 
-    let suggestions: Vec<CapabilitySuggestion> = program
-        .imports
+    check_imports(&program.imports, capabilities)
+}
+
+/// Checks already parsed imports against the application's declared capabilities.
+///
+/// # Errors
+///
+/// Returns a suggestion for each import missing a corresponding declaration.
+///
+/// ```
+/// # use intent::guardrails::check_imports;
+/// # use cortex::ast::Import;
+/// assert!(check_imports(&[], &[]).is_ok());
+/// assert!(check_imports(&[Import::Builtins], &[]).is_err());
+/// ```
+pub fn check_imports(
+    imports: &[cortex::ast::Import],
+    capabilities: &[CapabilityDef],
+) -> Result<(), Vec<CapabilitySuggestion>> {
+    let suggestions: Vec<CapabilitySuggestion> = imports
         .iter()
         .filter_map(|imp| check_import(imp, capabilities))
         .collect();

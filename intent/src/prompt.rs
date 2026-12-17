@@ -33,6 +33,14 @@ CRITICAL TYPE RULES:
 /// Builds a prompt for the `claude` CLI to expand a single [`Capability`]
 /// into valid Synapse code. Includes the full language specification.
 ///
+/// ```
+/// # use intent::{lexer::lex, parser::parse, prompt::build_prompt};
+/// let source = "module demo:\n  capability hello:\n    output: Int\n    intent: print hello";
+/// let program = parse(&lex(source).unwrap()).unwrap();
+/// let prompt = build_prompt(&program.modules[0].capabilities[0]);
+/// assert!(prompt.contains("imports before any function declarations"));
+/// ```
+///
 /// [`Capability`]: crate::ast::Capability
 pub fn build_prompt(cap: &Capability) -> String {
     let params = cap
@@ -67,10 +75,36 @@ GENERATE THIS FUNCTION:
   Behavior: {intent}
 
 Output ONLY valid Synapse code. No markdown, no backticks, no explanation, no comments.
-Start directly with "function"."#,
+Place any required imports before any function declarations."#,
         name = cap.name,
         intent = cap.intent,
     )
+}
+
+/// The application entry point uses the same order for prompting and validation.
+/// Each pair contains the declared Synapse type and binding name.
+pub(crate) fn main_parameters(app: &Application) -> impl Iterator<Item = (&str, &str)> {
+    app.args
+        .verb
+        .iter()
+        .map(|name| ("String", name.as_str()))
+        .chain(
+            app.args
+                .flags
+                .iter()
+                .map(|flag| (flag.ty.as_deref().unwrap_or("Bool"), flag.long_name.as_str())),
+        )
+        .chain(
+            app.args
+                .positionals
+                .iter()
+                .map(|pos| (pos.ty.as_str(), pos.binding.as_str())),
+        )
+        .chain(
+            app.environment
+                .iter()
+                .map(|env| (env.ty.as_str(), env.binding.as_str())),
+        )
 }
 
 /// Builds a prompt for the `claude` CLI to expand an [`Application`]
@@ -85,27 +119,11 @@ Start directly with "function"."#,
 ///
 /// [`Application`]: crate::ast::Application
 pub fn build_application_prompt(app: &Application, apis: &HashMap<String, ModuleApi>) -> String {
-    let mut main_params = Vec::new();
-
-    if let Some(ref verb) = app.args.verb {
-        main_params.push(format!("String {verb}"));
-    }
-    for flag in &app.args.flags {
-        let ty = flag.ty.as_deref().unwrap_or("Bool");
-        main_params.push(format!("{ty} {}", flag.long_name));
-    }
-    for pos in &app.args.positionals {
-        main_params.push(format!("{} {}", pos.ty, pos.binding));
-    }
-    for env in &app.environment {
-        main_params.push(format!("{} {}", env.ty, env.binding));
-    }
-
-    let main_sig = if main_params.is_empty() {
-        "function main() -> Int".to_owned()
-    } else {
-        format!("function main({}) -> Int", main_params.join(", "))
-    };
+    let main_params = main_parameters(app)
+        .map(|(ty, name)| format!("{ty} {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let main_sig = format!("function main({main_params}) -> Int");
 
     let capabilities_section = format_capabilities(app, apis);
     let intent_section = format_intent(app);
@@ -187,6 +205,7 @@ Start directly with "import" or "function"."#,
 /// assert!(prompt.contains("calculator"));
 /// assert!(prompt.contains("compute the factorial"));
 /// assert!(prompt.contains("pub"));
+/// assert!(prompt.contains("imports before any function declarations"));
 /// ```
 pub fn build_new_module_prompt(
     module_name: &str,
@@ -206,21 +225,14 @@ pub fn build_new_module_prompt(
     let mut apis_section = String::new();
     if !other_apis.is_empty() {
         apis_section.push_str("\nOTHER AVAILABLE MODULE APIs:\n");
-        for (name, api) in other_apis {
+        let mut modules: Vec<_> = other_apis.iter().collect();
+        modules.sort_unstable_by_key(|(name, _)| *name);
+        for (name, api) in modules {
             if name == module_name {
                 continue;
             }
             apis_section.push_str(&format!("  {name}:\n"));
-            for f in &api.functions {
-                let params = f
-                    .params
-                    .iter()
-                    .map(|(_, ty)| format_synapse_type(ty))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let ret = format_synapse_type(&f.return_type);
-                apis_section.push_str(&format!("    {}({params}) -> {ret}\n", f.name));
-            }
+            format_api_functions(&mut apis_section, Some(api));
         }
         apis_section.push('\n');
     }
@@ -241,7 +253,7 @@ RULES:
 2. Output valid .synapse code only
 3. No markdown, no backticks, no explanation, no comments
 4. Do NOT define a main function
-5. Start directly with "pub function"
+5. Place any required imports before any function declarations
 6. ONLY use Cons/Nil patterns when the scrutinee is a List type
 7. ONLY use true/false patterns when the scrutinee is a Bool expression
 8. ONLY use integer literal patterns when the scrutinee is an Int
@@ -260,7 +272,7 @@ pub function factorial(Int n) -> Int
 pub function double(Int x) -> Int
   returns x * 2
 
-Output ONLY valid Synapse code. Start directly with "pub function"."#,
+Output ONLY valid Synapse code."#,
     )
 }
 
@@ -342,7 +354,7 @@ fn format_capabilities(app: &Application, apis: &HashMap<String, ModuleApi>) -> 
             },
             CapabilityKind::NewCrate => {
                 out.push_str(":\n");
-                out.push_str("    YOU MUST GENERATE THIS CRATE.\n");
+                out.push_str("    Crate generation is unsupported.\n");
             },
         }
     }
@@ -351,14 +363,17 @@ fn format_capabilities(app: &Application, apis: &HashMap<String, ModuleApi>) -> 
     out
 }
 
-/// Checks whether an optional API has no functions.
+/// Checks whether an optional API has no public declarations.
 fn api_is_empty(api: Option<&ModuleApi>) -> bool {
-    api.is_none_or(|a| a.functions.is_empty())
+    api.is_none_or(|a| a.functions.is_empty() && a.values.is_empty())
 }
 
-/// Appends function signatures from a resolved API to the output.
+/// Appends public signatures and value types from a resolved API to the output.
 fn format_api_functions(out: &mut String, api: Option<&ModuleApi>) {
     let Some(api) = api else { return };
+    for (name, ty) in &api.values {
+        out.push_str(&format!("    value {name}: {ty}\n"));
+    }
     for f in &api.functions {
         let params = f
             .params
@@ -433,6 +448,23 @@ mod tests {
     };
 
     #[test]
+    fn generated_capabilities_and_modules_allow_leading_imports() {
+        let cap = Capability {
+            name: "hello".to_owned(),
+            inputs: vec![],
+            output: Some("Int".to_owned()),
+            intent: "print a greeting".to_owned(),
+        };
+        for prompt in [
+            build_prompt(&cap),
+            build_new_module_prompt("demo", &[], &HashMap::new()),
+        ] {
+            assert!(prompt.contains("imports before any function declarations"));
+            assert!(!prompt.contains("Start directly with"));
+        }
+    }
+
+    #[test]
     fn prompt_includes_builtin_api_from_resolved_apis() {
         let app = make_app(vec![CapabilityDef {
             name: "builtins".to_owned(),
@@ -500,6 +532,24 @@ mod tests {
             prompt.contains("weather_api (new module)"),
             "prompt should label the capability"
         );
+    }
+
+    #[test]
+    fn public_values_are_available_to_apps_and_generated_modules() {
+        let app = make_app(vec![CapabilityDef {
+            name: "constants".to_owned(),
+            kind: CapabilityKind::Import { path: None },
+        }]);
+        let api = ModuleApi {
+            name: "constants".to_owned(),
+            values: vec![("answer".to_owned(), Type::Int)],
+            functions: vec![],
+        };
+        let apis = HashMap::from([(api.name.clone(), api)]);
+        let main = build_application_prompt(&app, &apis);
+        assert!(main.contains("value answer: Int"));
+        assert!(main.contains("import constants"));
+        assert!(build_new_module_prompt("calc", &[], &apis).contains("value answer: Int"));
     }
 
     #[test]

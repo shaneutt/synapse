@@ -1,47 +1,51 @@
 # Synapse Weather App: Step-by-Step Guide
 
-This guide walks through building a weather app from a
-four-line `.intent` file to a running binary, showing
-every intermediate artifact.
+This guide shows how Axon and Cortex turn an Intent application
+into a native executable. Expansion uses the `claude` CLI. Running
+the result requires `curl` and contacts wttr.in.
 
 ## Step 1: The Application Intent
 
-The entire program, described in four lines:
+The example in `examples/intent/applications/app_weather.intent`
+declares the city argument and the builtins it needs.
 
 ```
 application weather:
   args:
     positional: city String
-  intent: fetch today's weather report for the given city from wttr.in and print it to stdout
+  capabilities:
+    builtins: import
+  intent:
+    description: fetch today's weather report for the given city from wttr.in and print it to stdout
+    properties:
+      - uses builtins to fetch weather data via http_get
+      - uses builtins to build the URL via concat
+      - uses builtins to print the result
 ```
-
-This declares:
-- A program called `weather`
-- One CLI argument: a city name (String)
-- What it does: fetch weather and print it
-
-No functions, no modules, no implementation.
 
 ## Step 2: Expand to Synapse
 
 ```console
-axon expand examples/intent/applications/app_weather.intent
+axon expand examples/intent/applications/app_weather.intent > weather.synapse
 ```
 
-A single LLM call expands the application directly
-into valid `.synapse` code. The prompt includes the
-full language spec, built-in function signatures, and
-the application's declared args and intent.
+Axon asks the `claude` CLI to generate the application.
+The prompt includes the language spec, built-in signatures,
+arguments and intent. Cortex checks the output and the
+expander verifies the signature of `main`. An invalid
+response gets one retry.
 
-Output:
+One possible expansion follows.
 
 ```synapse
+import builtins
+
 function build_url(String city) -> String
   value base = concat("https://wttr.in/", city)
   returns concat(base, "?format=3")
 
 function fetch_weather(String city) -> String
-  value url = concat("https://wttr.in/", city)
+  value url = build_url(city)
   value body = http_get(url)
   returns body
 
@@ -55,7 +59,7 @@ Three functions with correct types:
 - `build_url`: pure string work using `concat`
 - `fetch_weather`: calls `http_get` (returns String)
 - `main`: wires it together, calls `print` (returns
-  Int exit code)
+  the integer 0)
 
 ## Step 3: Emit Rust
 
@@ -67,23 +71,19 @@ Cortex transpiles the `.synapse` to valid Rust:
 
 ```rust
 fn __builtin_http_get(url: String) -> String {
-    let output = std::process::Command::new("curl")
-        .args(["-s", &url])
-        .output()
-        .expect("failed to run curl");
-    String::from_utf8(output.stdout)
-        .unwrap_or_default()
+    match std::process::Command::new("curl").args(["-s", "--", &url]).output() {
+        Ok(output) if output.status.success() => String::from_utf8(output.stdout).unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 fn build_url(city: String) -> String {
-    let base = format!("{}{}",
-        "https://wttr.in/".to_owned(), city);
+    let base = format!("{}{}", "https://wttr.in/".to_owned(), city);
     format!("{}{}", base, "?format=3".to_owned())
 }
 
 fn fetch_weather(city: String) -> String {
-    let url = format!("{}{}",
-        "https://wttr.in/".to_owned(), city);
+    let url = build_url(city);
     let body = __builtin_http_get(url);
     body
 }
@@ -95,8 +95,7 @@ fn synapse_main(city: String) -> i64 {
 }
 
 fn main() {
-    let args: Vec<String> =
-        std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 1 {
         eprintln!("usage: <program> <city>");
         std::process::exit(1);
@@ -135,11 +134,12 @@ Output:
 
 ```
 seattle: ⛅  +53°F
+0
 ```
 
 The binary parses "Seattle" from the command line,
 builds the wttr.in URL, fetches the weather via curl,
-and prints the result.
+and prints the result followed by the integer returned by `main`.
 
 ## Using `axon build` (Project Mode)
 
@@ -176,7 +176,8 @@ weather-project/
     synapse/
       main.synapse            # expanded .synapse
     rust/
-      main.rs                 # emitted Rust
+      src/
+        main.rs               # emitted Rust
     bin/
       weather                 # compiled binary
   .synapse-cache/
@@ -186,7 +187,7 @@ weather-project/
 Each intermediate is inspectable:
 - `target/synapse/main.synapse`: the generated
   Synapse functions
-- `target/rust/main.rs`: the emitted Rust with arg
+- `target/rust/src/main.rs`: the emitted Rust with arg
   parsing, `http_get` implementation, etc.
 - `target/bin/weather`: the final executable
 
@@ -195,7 +196,7 @@ Each intermediate is inspectable:
 ```
 app.intent
   -> [claude: expand] -> target/synapse/main.synapse
-  -> [cortex: emit] -> target/rust/main.rs
+  -> [cortex: emit] -> target/rust/src/main.rs
   -> [rustc: compile] -> target/bin/weather
 ```
 

@@ -1,9 +1,16 @@
-use std::collections::HashMap;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
-use cortex::module::ModuleApi;
+use cortex::{
+    ast::Import,
+    module::{ModuleApi, ModuleMap},
+    typed_ast::{TypedDeclaration, TypedProgram},
+};
 
 use crate::{
-    ast::{Capability, CapabilityKind, IntentProgram, Pipeline, PipelineStep},
+    ast::{Capability, CapabilityKind, IntentProgram, Pipeline},
     error::IntentError,
     llm::{self, ExpandedApplication},
     templates, validator,
@@ -42,7 +49,7 @@ use crate::{
 /// [`IntentError`]: crate::error::IntentError
 /// [`IntentError::NoTemplateMatch`]: crate::error::IntentError::NoTemplateMatch
 pub fn expand(program: &IntentProgram) -> Result<String, IntentError> {
-    let expanded = expand_core(program, false, &HashMap::new())?;
+    let (expanded, _) = expand_checked(program, false, &HashMap::new())?;
     Ok(expanded.main_synapse)
 }
 
@@ -63,7 +70,7 @@ pub fn expand(program: &IntentProgram) -> Result<String, IntentError> {
 ///
 /// [`IntentError`]: crate::error::IntentError
 pub fn expand_with_llm(program: &IntentProgram) -> Result<String, IntentError> {
-    let expanded = expand_core(program, true, &HashMap::new())?;
+    let (expanded, _) = expand_checked(program, true, &HashMap::new())?;
     Ok(expanded.main_synapse)
 }
 
@@ -82,7 +89,7 @@ pub fn expand_with_llm_and_apis(
     program: &IntentProgram,
     apis: &HashMap<String, ModuleApi>,
 ) -> Result<String, IntentError> {
-    let expanded = expand_core(program, true, apis)?;
+    let (expanded, _) = expand_checked(program, true, apis)?;
     Ok(expanded.main_synapse)
 }
 
@@ -104,305 +111,207 @@ pub fn expand_with_llm_and_apis_full(
     program: &IntentProgram,
     apis: &HashMap<String, ModuleApi>,
 ) -> Result<ExpandedApplication, IntentError> {
-    expand_core(program, true, apis)
+    Ok(expand_checked(program, true, apis)?.0)
 }
 
-/// Core expansion logic shared by [`expand`], [`expand_with_llm`],
-/// [`expand_with_llm_and_apis`], and [`expand_with_llm_and_apis_full`].
+/// Expands the source and returns the typed tree checked against the exact
+/// expansion and resolved APIs. Generated module signatures also participate
+/// in the application's type check. Callers must recheck cached or edited text.
 ///
-/// Applications are expanded directly to `.synapse` in a single
-/// LLM call. When `new module` capabilities are present, each is
-/// generated via a separate LLM call first, and its API is injected
-/// into the main application prompt.
+/// # Errors
 ///
-/// Modules go through per-capability template/LLM expansion as before.
-fn expand_core(
+/// Returns [`IntentError`] on structural, generation or type errors. With
+/// `use_llm` disabled, only template-backed modules can be expanded.
+///
+/// ```
+/// # use intent::{lexer::lex, parser::parse, expander::expand_checked};
+/// # use cortex::module::ModuleMap;
+/// let source = "module math:\n  capability gcd:\n    input: Int a, Int b\n    output: Int\n    intent: gcd\n  pipeline p:\n    gcd(x, y)";
+/// let program = parse(&lex(source).unwrap()).unwrap();
+/// let (generated, typed) = expand_checked(&program, false, &ModuleMap::new()).unwrap();
+/// assert!(generated.main_synapse.contains("function p(Int x, Int y)"));
+/// assert_eq!(typed, cortex::compile_check(&generated.main_synapse).unwrap());
+/// let invalid = parse(&lex(&source.replace("gcd(x, y)", "gcd(x)")).unwrap()).unwrap();
+/// assert!(expand_checked(&invalid, false, &ModuleMap::new()).is_err());
+/// ```
+pub fn expand_checked(
     program: &IntentProgram,
     use_llm: bool,
-    apis: &HashMap<String, ModuleApi>,
-) -> Result<ExpandedApplication, IntentError> {
-    tracing::debug!(use_llm, "expanding intent program");
-
+    apis: &ModuleMap,
+) -> Result<(ExpandedApplication, TypedProgram), IntentError> {
     validator::validate_for_expansion(program)?;
-    if !program.applications.is_empty() && !use_llm {
-        return Err(IntentError::LlmUnavailable {
-            message: "application expansion requires LLM (remove --no-llm)".to_owned(),
-        });
-    }
-
-    if !program.applications.is_empty() {
-        let app = &program.applications[0];
-        tracing::info!(name = %app.name, "expanding application directly to .synapse");
+    if let Some(app) = program.applications.first() {
+        if !use_llm {
+            return Err(IntentError::LlmUnavailable {
+                message: "application expansion requires LLM (remove --no-llm)".to_owned(),
+            });
+        }
         return expand_application_with_modules(app, apis);
     }
 
+    let reserved = declaration_names(program)?;
     let mut output = String::new();
-    let mut used_llm = false;
-    let mut emitted_fns: std::collections::HashSet<String> = std::collections::HashSet::new();
-
+    let mut imports = Vec::new();
     for module in &program.modules {
         for cap in &module.capabilities {
-            let (code, was_llm) = expand_single_capability(cap, use_llm)?;
-            used_llm |= was_llm;
-            let deduped = deduplicate_functions(&code, &mut emitted_fns);
-            output.push_str(&deduped);
-            if !output.ends_with('\n') {
-                output.push('\n');
+            if let Some(code) = templates::expand_with_names(cap, &reserved) {
+                output.push_str(&code);
+            } else if use_llm {
+                let (code, typed) = llm::generate_capability(cap)?;
+                append_fragment(&mut output, &mut imports, &code, typed);
+            } else {
+                return Err(IntentError::NoTemplateMatch {
+                    name: cap.name.clone(),
+                    intent: cap.intent.clone(),
+                });
             }
         }
         for pipe in &module.pipelines {
-            let code = expand_pipeline(pipe, &module.capabilities);
-            let deduped = deduplicate_functions(&code, &mut emitted_fns);
-            output.push_str(&deduped);
-            if !output.ends_with('\n') {
-                output.push('\n');
-            }
+            output.push_str(&expand_pipeline(pipe, &module.capabilities)?);
         }
     }
 
-    if !used_llm {
-        verify_compiles(&output)?;
+    if !imports.is_empty() {
+        let mut header = String::new();
+        for import in imports {
+            match import {
+                Import::Builtins => header.push_str("import builtins\n"),
+                Import::SynapseModule(name) => header.push_str(&format!("import {name}\n")),
+                Import::RustCrate(name) => header.push_str(&format!("import rust {name}\n")),
+            }
+        }
+        output.insert_str(0, &header);
     }
-
-    Ok(ExpandedApplication {
-        main_synapse: output,
-        modules: HashMap::new(),
-    })
+    let typed = cortex::compile_check_with_modules(&output, apis)
+        .map_err(|e| IntentError::CompilationFailed { message: e.to_string() })?;
+    Ok((
+        ExpandedApplication {
+            main_synapse: output,
+            modules: HashMap::new(),
+        },
+        typed,
+    ))
 }
 
-// ---------------------------------------------------------------------------
-// Application with New Module Expansion
-// ---------------------------------------------------------------------------
+/// Reserves user declarations in the single namespace emitted for all Intent modules.
+fn declaration_names(program: &IntentProgram) -> Result<HashSet<&str>, IntentError> {
+    let mut names = HashSet::new();
+    for module in &program.modules {
+        for name in module
+            .capabilities
+            .iter()
+            .map(|cap| &cap.name)
+            .chain(module.pipelines.iter().map(|pipe| &pipe.name))
+        {
+            if !names.insert(name.as_str()) {
+                return Err(IntentError::DuplicateName {
+                    kind: "expanded function".to_owned(),
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+    Ok(names)
+}
 
-/// Expands an application, generating separate modules for `new module`
-/// capabilities before generating the main `.synapse` source.
-///
-/// For each `new module` capability:
-/// 1. Generate the module via a separate LLM call
-/// 2. Extract the module's public API via cortex
-/// 3. Add the API to the prompt for the main expansion
-///
-/// The main `.synapse` uses `import <name>` and qualified calls.
+/// Hoists imports using the parsed declaration boundary. Preserve every
+/// declaration verbatim so that Cortex can diagnose conflicting helpers.
+fn append_fragment(output: &mut String, imports: &mut Vec<Import>, source: &str, typed: TypedProgram) {
+    for import in typed.imports {
+        if !imports.contains(&import) {
+            imports.push(import);
+        }
+    }
+    let Some(first) = typed.declarations.first() else {
+        return;
+    };
+    let line = match first {
+        TypedDeclaration::Function(f) => f.span.line,
+        TypedDeclaration::Value(v) => v.span.line,
+    };
+    for text in source.lines().skip((line - 1) as usize) {
+        output.push_str(text);
+        output.push('\n');
+    }
+}
+
+/// Generates modules in declaration order. The first generated API requires
+/// extending the supplied map, while ordinary applications can borrow it.
 fn expand_application_with_modules(
     app: &crate::ast::Application,
-    base_apis: &HashMap<String, ModuleApi>,
-) -> Result<ExpandedApplication, IntentError> {
-    let new_module_caps: Vec<&str> = app
-        .capabilities
-        .iter()
-        .filter(|c| c.kind == CapabilityKind::NewModule)
-        .map(|c| c.name.as_str())
-        .collect();
-
-    if new_module_caps.is_empty() {
-        tracing::info!(name = %app.name, "no new module capabilities, expanding directly");
-        let main_synapse = llm::expand_application(app, base_apis)?;
-        return Ok(ExpandedApplication {
-            main_synapse,
-            modules: HashMap::new(),
-        });
-    }
-
-    tracing::info!(
-        name = %app.name,
-        modules = ?new_module_caps,
-        "expanding new module capabilities before main application"
-    );
-
-    let mut merged_apis = base_apis.clone();
-    let mut generated_modules = HashMap::new();
-
-    for module_name in &new_module_caps {
-        tracing::info!(module = %module_name, "generating new module");
-
-        let module_source = llm::expand_new_module(module_name, &app.intent.properties, &merged_apis)?;
-
-        let api = extract_module_api(module_name, &module_source)?;
-        tracing::info!(
-            module = %module_name,
-            functions = api.functions.len(),
-            "extracted API from generated module"
-        );
-
-        merged_apis.insert((*module_name).to_owned(), api);
-        generated_modules.insert((*module_name).to_owned(), module_source);
-    }
-
-    tracing::info!(name = %app.name, "expanding main application with generated module APIs");
-    let main_synapse = llm::expand_application(app, &merged_apis)?;
-
-    Ok(ExpandedApplication {
-        main_synapse,
-        modules: generated_modules,
-    })
-}
-
-/// Extracts a [`ModuleApi`] from generated `.synapse` source code.
-///
-/// Compiles the source through cortex and uses [`extract_api`] to
-/// enumerate `pub` function signatures.
-///
-/// [`ModuleApi`]: cortex::module::ModuleApi
-/// [`extract_api`]: cortex::module::extract_api
-fn extract_module_api(module_name: &str, source: &str) -> Result<ModuleApi, IntentError> {
-    let typed = cortex::compile_check(source).map_err(|e| IntentError::LlmOutputInvalid {
-        name: module_name.to_owned(),
-        message: e.to_string(),
-    })?;
-    Ok(cortex::module::extract_api(module_name, &typed))
-}
-
-// ---------------------------------------------------------------------------
-// Capability Expansion
-// ---------------------------------------------------------------------------
-
-/// Expands a single capability via template, with optional LLM fallback.
-/// Returns the code and whether LLM was used.
-fn expand_single_capability(cap: &Capability, use_llm: bool) -> Result<(String, bool), IntentError> {
-    tracing::info!(
-        name = %cap.name,
-        intent = %cap.intent,
-        "expanding capability"
-    );
-
-    if let Some(code) = templates::expand_capability(cap) {
-        return Ok((code, false));
-    }
-
-    if use_llm {
-        tracing::info!(name = %cap.name, "no template match, falling back to LLM");
-        let code = llm::expand_with_claude(cap)?;
-        return Ok((code, true));
-    }
-
-    Err(IntentError::NoTemplateMatch {
-        name: cap.name.clone(),
-        intent: cap.intent.clone(),
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Pipeline Expansion
-// ---------------------------------------------------------------------------
-
-/// Removes functions from `code` whose names are already in `seen`.
-/// Adds newly seen function names to `seen`.
-fn deduplicate_functions(code: &str, seen: &mut std::collections::HashSet<String>) -> String {
-    let mut result = String::new();
-    let mut current_fn = String::new();
-    let mut current_name: Option<String> = None;
-
-    for line in code.lines() {
-        if line.starts_with("function ") {
-            if let Some(ref name) = current_name {
-                if !seen.contains(name) {
-                    seen.insert(name.clone());
-                    result.push_str(&current_fn);
-                }
-            }
-            current_fn = format!("{line}\n");
-            current_name = line
-                .strip_prefix("function ")
-                .and_then(|rest| rest.split('(').next())
-                .map(str::to_owned);
-        } else {
-            current_fn.push_str(line);
-            current_fn.push('\n');
+    base_apis: &ModuleMap,
+) -> Result<(ExpandedApplication, TypedProgram), IntentError> {
+    let mut apis = Cow::Borrowed(base_apis);
+    let mut modules = HashMap::new();
+    for cap in &app.capabilities {
+        if cap.kind == CapabilityKind::NewModule {
+            let (source, api) = llm::generate_module(&cap.name, &app.intent.properties, &apis, Some(app))?;
+            apis.to_mut().insert(cap.name.clone(), api);
+            modules.insert(cap.name.clone(), source);
         }
     }
-
-    if let Some(ref name) = current_name {
-        if !seen.contains(name) {
-            seen.insert(name.clone());
-            result.push_str(&current_fn);
-        }
-    }
-
-    result
+    let (main_synapse, typed) = llm::generate_application(app, &apis)?;
+    Ok((ExpandedApplication { main_synapse, modules }, typed))
 }
 
 /// Expands a pipeline into a Synapse function that chains steps.
 ///
 /// Each step binds its result to `value`, and the final step
 /// uses `returns`.
-fn expand_pipeline(pipe: &Pipeline, capabilities: &[Capability]) -> String {
+fn expand_pipeline(pipe: &Pipeline, capabilities: &[Capability]) -> Result<String, IntentError> {
     tracing::info!(name = %pipe.name, "expanding pipeline");
 
-    let first_step = pipe.steps.first();
-    let last_step = pipe.steps.last();
-
-    let input_params = first_step
-        .map(|s| infer_pipeline_input(s, capabilities))
-        .unwrap_or_default();
-
-    let return_type = last_step.map_or_else(|| "Int".to_owned(), |s| infer_step_output(s, capabilities));
-
+    let mut input_params = String::new();
+    let mut return_type = "Int";
     let mut body = String::new();
-
     for (i, step) in pipe.steps.iter().enumerate() {
-        let args = step.args.join(", ");
-        let call = format!("{}({args})", step.capability);
-        let is_last = i == pipe.steps.len() - 1;
-
-        if is_last {
-            body.push_str(&format!("  returns {call}\n"));
-        } else {
-            let binding = pipe
-                .steps
-                .get(i + 1)
-                .and_then(|s| s.args.first())
-                .map_or_else(|| format!("v{i}"), Clone::clone);
+        let cap = capabilities
+            .iter()
+            .find(|cap| cap.name == step.capability)
+            .ok_or_else(|| IntentError::UndefinedCapability {
+                pipeline: pipe.name.clone(),
+                capability: step.capability.clone(),
+            })?;
+        if step.args.len() != cap.inputs.len() {
+            return Err(IntentError::CompilationFailed {
+                message: format!(
+                    "pipeline '{}' step '{}' expects {} arguments, got {}",
+                    pipe.name,
+                    cap.name,
+                    cap.inputs.len(),
+                    step.args.len()
+                ),
+            });
+        }
+        if i == 0 {
+            let mut bindings = HashSet::new();
+            input_params = cap
+                .inputs
+                .iter()
+                .zip(&step.args)
+                .filter(|(_, arg)| bindings.insert(*arg))
+                .map(|(p, arg)| format!("{} {arg}", p.ty))
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+        let call = format!("{}({})", step.capability, step.args.join(", "));
+        if let Some(next) = pipe.steps.get(i + 1) {
+            let binding = next.args.first().ok_or_else(|| IntentError::CompilationFailed {
+                message: format!(
+                    "pipeline '{}' step '{}' must accept the previous result",
+                    pipe.name, next.capability
+                ),
+            })?;
             body.push_str(&format!("  value {binding} = {call}\n"));
+        } else {
+            return_type = cap.output.as_deref().unwrap_or("Int");
+            body.push_str(&format!("  returns {call}\n"));
         }
     }
-
-    format!(
-        "function {name}({input_params}) -> {return_type}\n{body}",
-        name = pipe.name,
-    )
-}
-
-/// Infers the pipeline input parameter string from the first step.
-fn infer_pipeline_input(step: &PipelineStep, capabilities: &[Capability]) -> String {
-    let cap = capabilities.iter().find(|c| c.name == step.capability);
-
-    match cap {
-        Some(c) => c
-            .inputs
-            .iter()
-            .map(|p| format!("{} {}", p.ty, step.args.first().unwrap_or(&p.name)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        None => step
-            .args
-            .iter()
-            .map(|a| format!("Int {a}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    }
-}
-
-/// Infers the output type of a pipeline step from its capability.
-fn infer_step_output(step: &PipelineStep, capabilities: &[Capability]) -> String {
-    capabilities
-        .iter()
-        .find(|c| c.name == step.capability)
-        .and_then(|c| c.output.clone())
-        .unwrap_or_else(|| "Int".to_owned())
-}
-
-// ---------------------------------------------------------------------------
-// Compilation Verification
-// ---------------------------------------------------------------------------
-
-/// Verifies that the expanded `.synapse` source compiles through cortex.
-fn verify_compiles(source: &str) -> Result<(), IntentError> {
-    tracing::debug!("verifying expanded code compiles");
-
-    cortex::compile_check(source).map_err(|e| IntentError::CompilationFailed { message: e.to_string() })?;
-
-    tracing::info!("expanded code compiles successfully");
-    Ok(())
+    Ok(format!(
+        "function {}({input_params}) -> {return_type}\n{body}",
+        pipe.name
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -432,8 +341,8 @@ mod tests {
             "module m:\n  capability fib:\n    input: Int n\n    output: Int\n    intent: compute fibonacci number\n",
         );
         assert!(
-            synapse.contains("fib(n - 1) + fib(n - 2)"),
-            "double recursion: {synapse}"
+            synapse.contains("fib_helper(remaining - 1, current, previous + current)"),
+            "linear recurrence: {synapse}"
         );
     }
 
@@ -565,7 +474,8 @@ module math:
                 pipelines: vec![],
             }],
         };
-        let expanded = expand_core(&program, false, &HashMap::new()).unwrap();
+        let (expanded, typed) = expand_checked(&program, false, &HashMap::new()).unwrap();
+        assert_eq!(typed, cortex::compile_check(&expanded.main_synapse).unwrap());
         assert!(
             expanded.modules.is_empty(),
             "non-application expansion produces no modules"
@@ -578,33 +488,31 @@ module math:
     }
 
     #[test]
-    fn extract_module_api_from_source() {
-        let source = "pub function add(Int a, Int b) -> Int\n  returns a + b\n";
-        let api = extract_module_api("calc", source).unwrap();
-        assert_eq!(api.name, "calc", "module name matches");
-        assert_eq!(api.functions.len(), 1, "one pub function extracted");
-        assert_eq!(api.functions[0].name, "add", "function name is add");
-        assert_eq!(api.functions[0].params.len(), 2, "add takes 2 params");
+    fn pipeline_binds_multiple_inputs_and_rejects_wrong_arity() {
+        let source = "module math:\n  capability gcd:\n    input: Int a, Int b\n    output: Int\n    intent: gcd\n  pipeline p:\n    gcd(x, y)";
+        assert!(expand_intent(source).contains("function p(Int x, Int y)"));
+        for args in ["x", "x, y, z"] {
+            let invalid = source.replace("x, y", args);
+            let program = parse(&lex(&invalid).unwrap()).unwrap();
+            assert!(matches!(expand(&program), Err(IntentError::CompilationFailed { .. })));
+        }
     }
 
     #[test]
-    fn extract_module_api_excludes_private() {
-        let source = "\
-pub function visible(Int x) -> Int
-  returns x + 1
+    fn conflicts_are_errors_and_imported_fragments_keep_public_declarations() {
+        let source = "module one:\n  capability calc:\n    input: Int x\n    intent: factorial\nmodule two:\n  capability calc:\n    input: Int x\n    intent: fib";
+        let program = parse(&lex(source).unwrap()).unwrap();
+        assert!(matches!(expand(&program), Err(IntentError::DuplicateName { .. })));
 
-function hidden(Int x) -> Int
-  returns x - 1
-";
-        let api = extract_module_api("mod", source).unwrap();
-        assert_eq!(api.functions.len(), 1, "only pub function extracted");
-        assert_eq!(api.functions[0].name, "visible");
-    }
-
-    #[test]
-    fn extract_module_api_invalid_source_errors() {
-        let result = extract_module_api("bad", "this is not valid synapse");
-        assert!(result.is_err(), "invalid source should produce error");
+        let mut output = String::new();
+        let mut imports = Vec::new();
+        for name in ["a", "b"] {
+            let code = format!("import builtins\n\npub function {name}() -> Int\n  returns 7");
+            append_fragment(&mut output, &mut imports, &code, cortex::compile_check(&code).unwrap());
+        }
+        assert_eq!(imports, vec![Import::Builtins]);
+        assert_eq!(output.matches("pub function").count(), 2);
+        assert_eq!(cortex::compile_check(&output).unwrap().declarations.len(), 2);
     }
 
     // ---------------------------------------------------------------------------

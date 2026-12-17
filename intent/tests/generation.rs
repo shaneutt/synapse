@@ -1,0 +1,236 @@
+//! Verifies generated programs through the same public boundaries as Axon.
+
+use std::{env, fs, path::PathBuf, process::Command};
+
+use cortex::module::ModuleMap;
+use intent::{ast::IntentProgram, error::IntentError, expander::expand_checked, lexer::lex, parser::parse};
+
+/// Test-owned files, isolated even when the Rust test runner uses multiple threads.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// Create a new directory without reusing any existing files.
+    fn new(case: &str) -> Self {
+        let dir = env::temp_dir().join(format!("intent-{case}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+/// Parses a complete fixture.
+fn program(source: &str) -> IntentProgram {
+    parse(&lex(source).unwrap()).unwrap()
+}
+
+#[test]
+fn linear_fibonacci_uses_collision_free_helpers_and_handles_the_signed_range() {
+    let source = "\
+module math:
+  capability main:
+    input: Int index
+    output: Int
+    intent: compute Fibonacci
+  capability main_helper:
+    input: Int n
+    output: Int
+    intent: factorial
+  pipeline main_helper0:
+    main_helper(input_value)
+";
+    let (expansion, typed) = expand_checked(&program(source), false, &ModuleMap::new()).unwrap();
+    assert_eq!(typed, cortex::compile_check(&expansion.main_synapse).unwrap());
+    assert!(expansion.main_synapse.contains("function main_helper00("));
+    assert_eq!(expansion.main_synapse.matches("main_helper00(").count(), 3);
+    let dir = Scratch::new("fib");
+    let rust = dir.0.join("fib.rs");
+    let bin = dir.0.join(format!("fib{}", env::consts::EXE_SUFFIX));
+    fs::write(&rust, cortex::emitter::emit(&typed)).unwrap();
+    let build = Command::new("rustc").arg(rust).arg("-o").arg(&bin).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    for (input, expected) in [
+        (i64::MIN, -1_i64),
+        (-1, -1),
+        (0, 0),
+        (1, 1),
+        (2, 1),
+        (10, 55),
+        (36, 14_930_352),
+        (92, 7_540_113_804_746_346_429),
+        (93, -1),
+        (i64::MAX, -1),
+    ] {
+        let result = Command::new(&bin).arg(input.to_string()).output().unwrap();
+        assert!(
+            result.status.success(),
+            "index {input}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            expected.to_string(),
+            "index {input}"
+        );
+    }
+}
+
+#[test]
+fn declaration_collisions_and_invalid_template_signatures_are_diagnostics() {
+    let source = "module a:\n  capability calc:\n    input: Int n\n    output: Int\n    intent: factorial\n";
+    let duplicate = format!(
+        "{source}{}",
+        source.replace("module a:", "module b:").replace("factorial", "fib")
+    );
+    let check = |input: &str| expand_checked(&program(input), false, &ModuleMap::new());
+    assert!(matches!(check(&duplicate), Err(IntentError::DuplicateName { .. })));
+    assert!(matches!(
+        check(&source.replace("Int n", "Int n, Int weight")),
+        Err(IntentError::NoTemplateMatch { .. })
+    ));
+    let gcd = "module m:\n  capability gcd:\n    input: Int a, Int b\n    output: Int\n    intent: gcd\n  pipeline p:\n    gcd(x, y)";
+    assert!(check(gcd).unwrap().0.main_synapse.contains("function p(Int x, Int y)"));
+    let repeated = check(&gcd.replace("x, y", "x, x")).unwrap().0;
+    assert!(
+        repeated
+            .main_synapse
+            .contains("function p(Int x) -> Int\n  returns gcd(x, x)")
+    );
+    assert!(matches!(
+        check(&gcd.replace("x, y", "x")),
+        Err(IntentError::CompilationFailed { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn model_responses_are_validated_in_context() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Only the subprocess sees the fake CLI. No process-wide environment mutation.
+    if env::var_os("SYNAPSE_INTENT_FIXTURE").is_none() {
+        let dir = Scratch::new("responses");
+        let stub = dir.0.join("claude");
+        fs::write(
+            &stub,
+            r#"#!/bin/sh
+set -eu
+n=0
+if [ -f count ]; then read -r n <count; fi
+n=$((n+1))
+echo "$n" >count
+printf '%s' "$2" >"prompt$n"
+exec /bin/cat "response$n"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "model_responses_are_validated_in_context", "--nocapture"])
+            .current_dir(&dir.0)
+            .env("PATH", &dir.0)
+            .env("SYNAPSE_INTENT_FIXTURE", &dir.0)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        assert_eq!(fs::read_to_string(dir.0.join("count")).unwrap().trim(), "12");
+        return;
+    }
+    assert_eq!(env::var_os("SYNAPSE_INTENT_FIXTURE"), env::var_os("PATH"));
+    let responses = [
+        "function private() -> Int\n  returns 7",
+        "import math\npub function calculate() -> Int\n  returns math.answer()",
+        "function helper() -> Int\n  returns 0",
+        "import calculator\nfunction main() -> Int\n  returns calculator.calculate()",
+        "```",
+        "import builtins\npub function answer(Int n) -> Int\n  returns builtins.print(\"hello\")",
+        "function unrelated(Int n) -> Int\n  returns n",
+        "function answer(Bool n) -> Int\n  returns 3",
+        "function even(Int n) -> Bool\n  returns n % 2 == 0",
+        "function broken(Int n) -> Int\n  returns n\nfunction factorial(Int n) -> Int\n  returns 42",
+        "this is not valid synapse",
+        "function weighted_factorial(Int n, Int weight) -> Int\n  returns n * weight",
+    ];
+    for (index, response) in responses.iter().enumerate() {
+        fs::write(format!("response{}", index + 1), response).unwrap();
+    }
+    let math = cortex::compile_check("pub function answer() -> Int\n  returns 42").unwrap();
+    let mut apis = ModuleMap::from([("math".to_owned(), cortex::module::extract_api("math", &math))]);
+    let app = program(
+        "\
+application demo:
+  capabilities:
+    math: import
+    calculator: new module
+  intent:
+    description: calculate
+    properties:
+      - uses calculator to calculate
+      - uses math to supply the answer",
+    );
+    assert!(matches!(
+        expand_checked(&app, false, &apis),
+        Err(IntentError::LlmUnavailable { .. })
+    ));
+    for args in [
+        "flag: --value",
+        "positional: xs List<Int>",
+        "verb: run\n    flag: --run",
+    ] {
+        let invalid = program(&format!("application demo:\n  args:\n    {args}\n  intent: report"));
+        assert!(expand_checked(&invalid, true, &apis).is_err());
+        assert!(intent::llm::expand_application(&invalid.applications[0], &apis).is_err());
+        assert!(!std::path::Path::new("count").exists());
+    }
+    let (generated, typed) = expand_checked(&app, true, &apis).unwrap();
+    let module = cortex::compile_check_with_modules(&generated.modules["calculator"], &apis).unwrap();
+    apis.insert(
+        "calculator".to_owned(),
+        cortex::module::extract_api("calculator", &module),
+    );
+    assert_eq!(
+        typed,
+        cortex::compile_check_with_modules(&generated.main_synapse, &apis).unwrap()
+    );
+    assert!(fs::read_to_string("prompt3").unwrap().contains("calculate() -> Int"));
+    assert!(
+        fs::read_to_string("prompt1")
+            .unwrap()
+            .contains("imports before any function declarations")
+    );
+
+    let module = "module m:\n  capability factorial:\n    input: Int n\n    output: Int\n    intent: factorial\n  capability answer:\n    input: Int n\n    output: Int\n    intent: display greeting";
+    let (generated, typed) = expand_checked(&program(module), true, &ModuleMap::new()).unwrap();
+    assert!(
+        fs::read_to_string("prompt5")
+            .unwrap()
+            .contains("imports before any function declarations")
+    );
+    assert!(generated.main_synapse.starts_with("import builtins\n"));
+    assert!(generated.main_synapse.contains("pub function answer("));
+    assert_eq!(typed, cortex::compile_check(&generated.main_synapse).unwrap());
+    assert!(matches!(
+        expand_checked(&program(module), true, &ModuleMap::new()),
+        Err(IntentError::LlmOutputInvalid { .. })
+    ));
+
+    let mixed = "module m:\n  capability even:\n    input: Int n\n    output: Bool\n    intent: determine whether n is even\n  capability factorial:\n    input: Int n\n    output: Int\n    intent: factorial\n  pipeline p:\n    even(x) -> factorial(result)";
+    assert!(matches!(
+        expand_checked(&program(mixed), true, &ModuleMap::new()),
+        Err(IntentError::CompilationFailed { .. })
+    ));
+    let conflict = module.replace("answer", "broken");
+    assert!(matches!(
+        expand_checked(&program(&conflict), true, &ModuleMap::new()),
+        Err(IntentError::CompilationFailed { .. })
+    ));
+    let weighted = program(
+        "module m:\n  capability weighted_factorial:\n    input: Int n, Int weight\n    output: Int\n    intent: factorial",
+    );
+    let (expanded, _) = expand_checked(&weighted, true, &ModuleMap::new()).unwrap();
+    assert!(expanded.main_synapse.contains("Int weight"));
+}

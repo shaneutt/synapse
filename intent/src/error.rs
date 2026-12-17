@@ -59,10 +59,10 @@ pub enum IntentError {
         found: String,
     },
 
-    /// A duplicate name was declared (type, module, or capability).
+    /// A name was declared more than once in the same scope.
     #[error("duplicate {kind} name '{name}'")]
     DuplicateName {
-        /// The kind of duplicate (type, module, capability).
+        /// The kind of declaration or binding.
         kind: String,
         /// The duplicate name.
         name: String,
@@ -82,6 +82,22 @@ pub enum IntentError {
     UnresolvedType {
         /// The unresolved type name.
         name: String,
+    },
+
+    /// An argument or environment binding cannot appear in a Synapse signature.
+    #[error("application binding '{name}' is not a valid Synapse identifier")]
+    InvalidBinding {
+        /// The invalid binding name.
+        name: String,
+    },
+
+    /// The CLI cannot convert strings to this parameter type.
+    #[error("unsupported type '{ty}' for application binding '{name}', expected String, Bool or Int")]
+    UnsupportedBindingType {
+        /// The affected binding.
+        name: String,
+        /// The declared type.
+        ty: String,
     },
 
     /// A capability is missing its intent phrase.

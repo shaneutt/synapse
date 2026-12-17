@@ -41,9 +41,15 @@ application wordcount:
 | Typed flag | `flag: --port Int default 8080` | Required if no default |
 | Positional | `positional: file String` | Required, ordered |
 
-Integer defaults for flags and environment variables accept
-signed 64-bit values such as `default -1`. Quoted values
-must close on the same line.
+Arguments and environment variables become parameters of
+`main`. Each name must be a unique Synapse identifier.
+For example, `--limit` and a positional named `limit` conflict,
+and `--value` would use the reserved keyword `value`.
+
+Supported parameter types are `String`, `Int` and `Bool`.
+Integer defaults accept signed 64-bit values such as
+`default -1`. Boolean defaults accept `true` or `false`.
+Quoted values must close on the same line.
 
 ### Capabilities
 
@@ -146,13 +152,18 @@ A module groups related capabilities and pipelines.
 
 ```yaml
 module math:
+  capability gcd:
+    input: Int a, Int b
+    output: Int
+    intent: greatest common divisor
+
   capability factorial:
     input: Int n
     output: Int
     intent: compute factorial using recursion
 
-  pipeline double_then_sum:
-    double_all(xs) -> list_sum(doubled)
+  pipeline factorial_of_gcd:
+    gcd(x, y) -> factorial(divisor)
 ```
 
 ## Capabilities
@@ -175,16 +186,24 @@ or expanded by an LLM into `.synapse` code.
 | Keyword in Intent | Pattern |
 | ------------------- | --------- |
 | `factorial` | Recursive match on 0/n |
-| `fibonacci`, `fib` | Double recursive |
+| `fibonacci`, `fib` | Linear recursion with two consecutive values |
 | `sum` | Recursive list fold |
 | `length`, `count` | Recursive list count |
 | `reverse` | Accumulator pattern |
-| `map` | Recursive list transform |
-| `filter` | Recursive list filter |
+| `map` | Double every integer |
+| `filter` | Keep strictly positive integers |
 | `gcd`, `greatest common` | Euclidean algorithm |
 | `power`, `exponent` | Recursive exponentiation |
 | `max`, `maximum` | Helper-based list scan |
 | `min`, `minimum` | Helper-based list scan |
+
+Template matching requires whole keywords and compatible input and
+output types. A mismatch uses the same fallback as an unknown phrase.
+
+The Fibonacci template accepts indices 0 through 92, the largest
+index whose result fits in an `Int`. It returns -1 for negative
+indices and indices above 92. Each recursive step advances one
+index and the generated helper uses at most 92 stack frames.
 
 ## Pipelines
 
@@ -195,9 +214,11 @@ pipeline process:
   step_one(x) -> step_two(result) -> step_three(final)
 ```
 
-Each arrow must be followed by a step. Each result feeds
-the next step. The pipeline expands
-to a Synapse function with `value` bindings.
+The first step names the pipeline inputs in argument order.
+For example, `gcd(x, y)` above creates two `Int` parameters
+named `x` and `y`. Each arrow must be followed by a call
+whose first argument names the previous result. Every call
+must match the capability's declared argument count and types.
 
 ## Expansion
 
@@ -208,7 +229,9 @@ axon expand file.intent --no-llm # templates only
 
 The expander tries templates first. If no template
 matches and `--no-llm` is not set, the `claude` CLI is
-called to generate the function body.
+called to generate the function. All modules in one Intent
+file expand into a single program, so capability and pipeline
+names must be unique across modules.
 
 ## LLM Expansion
 
@@ -220,20 +243,23 @@ structured prompt containing:
 - The capability's name, inputs, output, and intent
 - Rules for valid Synapse syntax
 
-The LLM response is validated through the cortex
-compiler (lex, parse, type-check) before being
-accepted. Invalid output is retried once.
+Cortex checks each generated function against its declared
+name, ordered parameters and return type. Invalid responses
+are retried once. The expander collects imports at the top
+of the program and type-checks the complete source, including
+templates, generated helpers and pipelines.
 
 ### Application Expansion
 
-Applications are expanded directly to `.synapse` code
-in a single LLM call. The prompt includes the full language
-spec, built-in signatures, the application's declared
-args/env/intent, and complete example programs. The
-LLM produces a ready-to-compile `.synapse` program
-that is validated through cortex before being accepted.
+Applications require the `claude` CLI. The expander generates
+each `new module` first, in declaration order. Each module
+must export at least one `pub` function and omit `main`.
+Cortex checks calls against the APIs of resolved dependencies
+and previously generated modules.
 
-Recommended LLM: [Claude](https://claude.ai) via the
-Anthropic API or `claude` CLI. For local use, Llama 3.1
-with grammar-constrained decoding (Outlines or
-llama.cpp GBNF).
+The final prompt includes the application intent, arguments,
+environment bindings and available APIs. The expander checks
+that the generated program imports only declared capabilities
+and defines a `main` returning `Int`. Its parameters must match
+the declared names and types in this order — verb, flags,
+positionals and environment bindings.

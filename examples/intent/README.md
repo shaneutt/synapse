@@ -3,8 +3,7 @@
 `.intent` files describe program logic at a higher level
 than `.synapse`. The intent layer expands structured
 capability descriptions into valid Synapse code, either
-via built-in templates (deterministic) or via
-grammar-constrained LLM expansion (for novel patterns).
+via built-in templates or via the `claude` CLI.
 
 ## Examples
 
@@ -29,27 +28,26 @@ cargo build --release
 Expand to `.synapse` source:
 
 ```console
-./target/release/axon expand examples/intent/data_pipeline.intent
+./target/release/axon expand examples/intent/modules/data_pipeline.intent --no-llm
 ```
 
-This prints the generated Synapse code to stdout. Redirect
-to a file to compile it:
+This prints the generated Synapse code to stdout. To
+check the generated math module, save it to a file.
 
 ```console
-./target/release/axon expand examples/intent/math.intent > math.synapse
-./target/release/cortex compile math.synapse -o math
-./math
+./target/release/axon expand examples/intent/modules/math.intent --no-llm > math.synapse
+./target/release/cortex check math.synapse
 ```
 
 ## Template Expansion (Deterministic)
 
 The expander recognizes 11 common patterns by matching
-keywords in the `intent:` phrase:
+whole keywords and checking the declared input and output types.
 
 | Keyword in Intent | Template |
 |-------------------|----------|
 | `factorial` | Recursive `match 0 -> 1, n -> n * f(n-1)` |
-| `fibonacci`, `fib` | Double recursive with base cases 0, 1 |
+| `fibonacci`, `fib` | Linear recursion for indices 0 through 92, returning -1 outside this range |
 | `sum` | Recursive list fold adding elements |
 | `length`, `count` | Recursive list fold counting elements |
 | `reverse` | Accumulator-based list reversal |
@@ -64,20 +62,6 @@ Template expansion is fully deterministic: same input
 always produces the same output.
 
 ## LLM Expansion (For Novel Patterns)
-
-When an intent phrase does not match any built-in
-template, an LLM can generate the function body. This
-requires grammar-constrained decoding so the output is
-guaranteed to be syntactically valid `.synapse`.
-
-**Recommended LLM:** [Claude](https://claude.ai)
-(Sonnet or Opus) via the Anthropic API. Claude produces
-high-quality code with strong instruction following,
-which pairs well with the structured prompt format. For
-local/offline use, Llama 3.1 (8B or 70B) with
-[Outlines](https://github.com/dottxt-ai/outlines) or
-[llama.cpp](https://github.com/ggml-org/llama.cpp) GBNF
-grammar constraints works well.
 
 LLM expansion is implemented via the `claude` CLI. When
 no template matches and `--no-llm` is not set, the

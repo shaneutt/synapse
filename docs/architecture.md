@@ -49,16 +49,21 @@ The intent crate has its own lex/parse pipeline for
 | `prompt` | Builds structured prompts for the LLM |
 | `error` | `IntentError` variants |
 
-Expansion order:
+Intent validates the program before expansion.
 
-1. Applications are expanded directly to `.synapse`
-   in a single LLM call (validated through cortex)
-2. Modules are validated, then each capability is
-   matched against templates
-3. Unmatched capabilities fall back to LLM (if enabled)
-4. Pipelines are expanded into chained function calls
-5. Module results are verified through cortex (lex,
-   parse, type-check)
+- Applications generate each `new module` in declaration
+  order, then generate the entry point. The prompt and
+  type checker use the same resolved and generated APIs.
+  The entry point must match the declared arguments and
+  environment bindings in order.
+- For Intent modules, the expander matches whole keywords
+  and compatible signatures against templates. Unmatched
+  capabilities can use the LLM unless `--no-llm` is set.
+  Pipelines become chained calls with local bindings.
+
+Cortex checks each LLM response and the complete expanded
+program. The expander retries an invalid response once and
+returns the checked program with the generated source.
 
 ## Cortex (Compiler)
 

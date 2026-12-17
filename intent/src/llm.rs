@@ -1,6 +1,9 @@
 use std::{collections::HashMap, process::Command};
 
-use cortex::module::ModuleApi;
+use cortex::{
+    module::{ModuleApi, ModuleMap, extract_api},
+    typed_ast::{TypedDeclaration, TypedProgram},
+};
 
 use crate::{
     ast::{Application, Capability, Property},
@@ -53,14 +56,7 @@ pub struct ExpandedApplication {
 /// [`Capability`]: crate::ast::Capability
 /// [`IntentError`]: crate::error::IntentError
 pub fn expand_with_claude(cap: &Capability) -> Result<String, IntentError> {
-    match try_expand(cap) {
-        Ok(code) => Ok(code),
-        Err(IntentError::LlmOutputInvalid { name, message }) => {
-            tracing::warn!(name = %name, error = %message, "first LLM attempt invalid, retrying");
-            try_expand(cap)
-        },
-        Err(e) => Err(e),
-    }
+    Ok(generate_capability(cap)?.0)
 }
 
 /// Generates a standalone `.synapse` module via the `claude` CLI.
@@ -80,83 +76,7 @@ pub fn expand_new_module(
     properties: &[Property],
     other_apis: &HashMap<String, ModuleApi>,
 ) -> Result<String, IntentError> {
-    match try_expand_new_module(module_name, properties, other_apis) {
-        Ok(code) => Ok(code),
-        Err(IntentError::LlmOutputInvalid { name, message }) => {
-            tracing::warn!(name = %name, error = %message, "first module LLM attempt invalid, retrying");
-            try_expand_new_module(module_name, properties, other_apis)
-        },
-        Err(e) => Err(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Private Implementation
-// ---------------------------------------------------------------------------
-
-/// Single attempt at new module expansion via LLM.
-fn try_expand_new_module(
-    module_name: &str,
-    properties: &[Property],
-    other_apis: &HashMap<String, ModuleApi>,
-) -> Result<String, IntentError> {
-    let prompt_text = prompt::build_new_module_prompt(module_name, properties, other_apis);
-
-    tracing::info!(module = %module_name, "expanding new module via claude CLI");
-
-    let output = Command::new("claude")
-        .args(["-p", &prompt_text, "--output-format", "text"])
-        .output()
-        .map_err(|e| IntentError::LlmUnavailable {
-            message: format!("failed to run 'claude': {e}. Is Claude Code installed?"),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(IntentError::LlmFailed {
-            message: format!("claude exited with {}: {stderr}", output.status),
-        });
-    }
-
-    let response = String::from_utf8_lossy(&output.stdout);
-    let code = extract_function(&response);
-
-    tracing::debug!(module = %module_name, len = code.len(), "received module LLM response");
-
-    validate_synapse_by_name(&code, module_name)?;
-
-    tracing::info!(module = %module_name, "new module expanded and validated successfully");
-    Ok(code)
-}
-
-/// Single attempt at LLM expansion.
-fn try_expand(cap: &Capability) -> Result<String, IntentError> {
-    let prompt = prompt::build_prompt(cap);
-
-    tracing::info!(name = %cap.name, "expanding capability via claude CLI");
-
-    let output = Command::new("claude")
-        .args(["-p", &prompt, "--output-format", "text"])
-        .output()
-        .map_err(|e| IntentError::LlmUnavailable {
-            message: format!("failed to run 'claude': {e}. Is Claude Code installed?"),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(IntentError::LlmFailed {
-            message: format!("claude exited with {}: {stderr}", output.status),
-        });
-    }
-
-    let response = String::from_utf8_lossy(&output.stdout);
-    let code = extract_function(&response);
-
-    tracing::debug!(name = %cap.name, len = code.len(), "received LLM response");
-
-    validate_synapse(&code, cap)?;
-
-    Ok(code)
+    Ok(generate_module(module_name, properties, other_apis, None)?.0)
 }
 
 /// Expands an [`Application`] directly into `.synapse` source code
@@ -196,99 +116,248 @@ fn try_expand(cap: &Capability) -> Result<String, IntentError> {
 /// [`IntentError`]: crate::error::IntentError
 pub fn expand_application(app: &Application, apis: &HashMap<String, ModuleApi>) -> Result<String, IntentError> {
     validator::validate_application(app)?;
-    match try_expand_application(app, apis) {
-        Ok(code) => Ok(code),
-        Err(IntentError::LlmOutputInvalid { name, message }) => {
-            tracing::warn!(name = %name, error = %message, "first application LLM attempt invalid, retrying");
-            try_expand_application(app, apis)
+    Ok(generate_application(app, apis)?.0)
+}
+
+/// Checks the declared imports and exact entry signature of a typed application.
+/// This also applies when the code came from a cache.
+///
+/// # Errors
+///
+/// Returns [`IntentError::LlmOutputInvalid`] on an undeclared import or
+/// a mismatch in name, parameter order, parameter type or return type.
+///
+/// ```
+/// # use intent::{lexer::lex, parser::parse, llm::validate_application_output};
+/// let src = "application demo:\n  args:\n    positional: city String\n  intent: greet";
+/// let app = &parse(&lex(src).unwrap()).unwrap().applications[0];
+/// let valid = cortex::compile_check("function main(String city) -> Int\n  returns 0").unwrap();
+/// validate_application_output(app, &valid).unwrap();
+/// let missing = cortex::compile_check("function helper() -> Int\n  returns 0").unwrap();
+/// assert!(validate_application_output(app, &missing).is_err());
+/// ```
+pub fn validate_application_output(app: &Application, typed: &TypedProgram) -> Result<(), IntentError> {
+    check_imports(app, typed)?;
+    require_signature(&app.name, typed, "main", prompt::main_parameters(app), "Int")
+}
+
+/// Extracts an API for a generated module after type checking it with its dependencies.
+///
+/// # Errors
+///
+/// Returns [`IntentError::LlmOutputInvalid`] for an application entry point or
+/// a module that exports no functions.
+///
+/// ```
+/// # use intent::llm::generated_module_api;
+/// let valid = cortex::compile_check("pub function f() -> Int\n  returns 7").unwrap();
+/// assert_eq!(
+///     generated_module_api("math", &valid)
+///         .unwrap()
+///         .functions
+///         .len(),
+///     1
+/// );
+/// let private = cortex::compile_check("function f() -> Int\n  returns 7").unwrap();
+/// assert!(generated_module_api("math", &private).is_err());
+/// ```
+pub fn generated_module_api(module_name: &str, typed: &TypedProgram) -> Result<ModuleApi, IntentError> {
+    if typed
+        .declarations
+        .iter()
+        .any(|decl| matches!(decl, TypedDeclaration::Function(f) if f.name == "main"))
+    {
+        return Err(invalid(module_name, "a generated module cannot define main"));
+    }
+    let api = extract_api(module_name, typed);
+    if api.functions.is_empty() {
+        return Err(invalid(module_name, "expected at least one public function"));
+    }
+    Ok(api)
+}
+
+/// Generates the main program and retains the actual typed tree for Axon.
+pub(crate) fn generate_application(app: &Application, apis: &ModuleMap) -> Result<(String, TypedProgram), IntentError> {
+    generate(&app.name, &prompt::build_application_prompt(app, apis), apis, |typed| {
+        validate_application_output(app, &typed)?;
+        Ok(typed)
+    })
+}
+
+/// Verifies exports inside the retry boundary, using all previously resolved module APIs.
+pub(crate) fn generate_module(
+    name: &str,
+    properties: &[Property],
+    apis: &ModuleMap,
+    app: Option<&Application>,
+) -> Result<(String, ModuleApi), IntentError> {
+    generate(
+        name,
+        &prompt::build_new_module_prompt(name, properties, apis),
+        apis,
+        |typed| {
+            if let Some(app) = app {
+                check_imports(app, &typed)?;
+            }
+            generated_module_api(name, &typed)
         },
-        Err(e) => Err(e),
+    )
+}
+
+/// Validates the requested capability and retains the parsed imports for composition.
+pub(crate) fn generate_capability(cap: &Capability) -> Result<(String, TypedProgram), IntentError> {
+    generate(&cap.name, &prompt::build_prompt(cap), &ModuleMap::new(), |typed| {
+        let params = cap.inputs.iter().map(|p| (p.ty.as_str(), p.name.as_str()));
+        require_signature(
+            &cap.name,
+            &typed,
+            &cap.name,
+            params,
+            cap.output.as_deref().unwrap_or("Int"),
+        )?;
+        Ok(typed)
+    })
+}
+
+/// Validates each response before accepting it. Only invalid generated text is retryable.
+fn generate<T>(
+    name: &str,
+    prompt: &str,
+    apis: &ModuleMap,
+    verify: impl Fn(TypedProgram) -> Result<T, IntentError>,
+) -> Result<(String, T), IntentError> {
+    let attempt = || {
+        let output = Command::new("claude")
+            .args(["-p", prompt, "--output-format", "text"])
+            .output()
+            .map_err(|e| IntentError::LlmUnavailable {
+                message: format!("failed to run 'claude': {e}. Is Claude Code installed?"),
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(IntentError::LlmFailed {
+                message: format!("claude exited with {}: {stderr}", output.status),
+            });
+        }
+
+        let response = String::from_utf8(output.stdout).map_err(|_| invalid(name, "response is not UTF-8"))?;
+        let code = extract_source(&response).ok_or_else(|| invalid(name, "incomplete markdown fence"))?;
+        let typed = cortex::compile_check_with_modules(code, apis).map_err(|e| invalid(name, e.to_string()))?;
+        let checked = verify(typed)?;
+        Ok((code.to_owned(), checked))
+    };
+
+    match attempt() {
+        Err(IntentError::LlmOutputInvalid { message, .. }) => {
+            tracing::warn!(name, error = %message, "first LLM attempt invalid, retrying");
+            attempt()
+        },
+        result => result,
     }
 }
 
-/// Single attempt at application expansion.
-fn try_expand_application(app: &Application, apis: &HashMap<String, ModuleApi>) -> Result<String, IntentError> {
-    let prompt_text = prompt::build_application_prompt(app, apis);
-
-    tracing::info!(name = %app.name, "expanding application directly to .synapse via claude CLI");
-
-    let output = Command::new("claude")
-        .args(["-p", &prompt_text, "--output-format", "text"])
-        .output()
-        .map_err(|e| IntentError::LlmUnavailable {
-            message: format!("failed to run 'claude': {e}. Is Claude Code installed?"),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(IntentError::LlmFailed {
-            message: format!("claude exited with {}: {stderr}", output.status),
-        });
-    }
-
-    let response = String::from_utf8_lossy(&output.stdout);
-    let code = extract_function(&response);
-
-    tracing::debug!(name = %app.name, len = code.len(), "received application .synapse code");
-
-    validate_synapse_by_name(&code, &app.name)?;
-    validate_imports_against_capabilities(&code, app)?;
-
-    tracing::info!(name = %app.name, "application expanded and validated successfully");
-
-    Ok(code)
-}
-
-// ---------------------------------------------------------------------------
-// Utilities
-// ---------------------------------------------------------------------------
-
-/// Strips markdown fences if the LLM wrapped the output.
-fn extract_function(response: &str) -> String {
+/// Removes a complete outer Markdown fence, including its optional language tag.
+fn extract_source(response: &str) -> Option<&str> {
     let trimmed = response.trim();
-
     if !trimmed.starts_with("```") {
-        return trimmed.to_owned();
+        return Some(trimmed);
     }
-
-    let lines: Vec<&str> = trimmed.lines().collect();
-    let start = 1;
-    let end = lines.iter().rposition(|l| l.trim() == "```").unwrap_or(lines.len());
-
-    lines[start..end].join("\n")
+    let (_, fenced) = trimmed.split_once('\n')?;
+    let (code, closing) = fenced.rsplit_once('\n')?;
+    (closing.trim() == "```").then(|| code.trim())
 }
 
-/// Validates the generated code compiles through the cortex pipeline.
-fn validate_synapse(code: &str, cap: &Capability) -> Result<(), IntentError> {
-    tracing::debug!(name = %cap.name, "validating LLM output through cortex");
-    validate_synapse_by_name(code, &cap.name)
+/// Checks imports without parsing the same source twice.
+fn check_imports(app: &Application, typed: &TypedProgram) -> Result<(), IntentError> {
+    guardrails::check_imports(&typed.imports, &app.capabilities)
+        .map_err(|suggestions| invalid(&app.name, guardrails::format_suggestions(&suggestions)))
 }
 
-/// Validates that every import in the generated code maps to a
-/// declared capability.
-fn validate_imports_against_capabilities(code: &str, app: &Application) -> Result<(), IntentError> {
-    tracing::debug!(name = %app.name, "validating imports against declared capabilities");
-
-    if let Err(suggestions) = guardrails::validate_imports(code, &app.capabilities) {
-        let msg = guardrails::format_suggestions(&suggestions);
-        return Err(IntentError::LlmOutputInvalid {
-            name: app.name.clone(),
-            message: msg,
-        });
+/// Checks parameter names too, since swapping same-typed arguments silently changes behavior.
+fn require_signature<'a>(
+    owner: &str,
+    typed: &TypedProgram,
+    name: &str,
+    mut parameters: impl Iterator<Item = (&'a str, &'a str)>,
+    result: &str,
+) -> Result<(), IntentError> {
+    let func = typed
+        .declarations
+        .iter()
+        .find_map(|decl| match decl {
+            TypedDeclaration::Function(f) if f.name == name => Some(f),
+            _ => None,
+        })
+        .ok_or_else(|| invalid(owner, format!("missing function '{name}'")))?;
+    let matches = func.params.iter().all(|p| {
+        parameters
+            .next()
+            .is_some_and(|(ty, binding)| p.name == binding && p.ty.to_string() == ty)
+    }) && parameters.next().is_none();
+    if !matches || func.return_type.to_string() != result {
+        return Err(invalid(owner, format!("signature mismatch for '{name}'")));
     }
-
-    tracing::info!(name = %app.name, "all imports match declared capabilities");
     Ok(())
 }
 
-/// Validates generated code through the cortex pipeline, using a
-/// name for error attribution.
-fn validate_synapse_by_name(code: &str, name: &str) -> Result<(), IntentError> {
-    cortex::compile_check(code).map_err(|e| IntentError::LlmOutputInvalid {
+/// Formats a retryable error for one model response.
+fn invalid(name: &str, message: impl Into<String>) -> IntentError {
+    IntentError::LlmOutputInvalid {
         name: name.to_owned(),
-        message: e.to_string(),
-    })?;
+        message: message.into(),
+    }
+}
 
-    tracing::info!(name = %name, "LLM output validated successfully");
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lexer::lex, parser::parse};
+
+    #[test]
+    fn fences_must_wrap_a_complete_body() {
+        assert_eq!(extract_source("```\n"), None);
+        assert_eq!(extract_source("```synapse\nabc"), None);
+        assert_eq!(extract_source("```synapse\r\nabc\r\n```"), Some("abc"));
+        assert_eq!(extract_source(" abc\n"), Some("abc"));
+    }
+
+    #[test]
+    fn application_validation_checks_exact_entry_and_imports() {
+        let source = "application demo:\n  args:\n    verb: command\n    positional: path String\n  intent: run";
+        let app = &parse(&lex(source).unwrap()).unwrap().applications[0];
+        for code in [
+            "function other() -> Int\n  returns 1",
+            "function main(String path, String command) -> Int\n  returns 1",
+            "function main(String command, Int path) -> Int\n  returns 1",
+            "function main(String command, String path) -> Bool\n  returns true",
+            "import builtins\nfunction main(String command, String path) -> Int\n  returns 0",
+        ] {
+            let typed = cortex::compile_check(code).unwrap();
+            assert!(validate_application_output(app, &typed).is_err(), "{code}");
+        }
+        let ok = cortex::compile_check("function main(String command, String path) -> Int\n  returns 0").unwrap();
+        validate_application_output(app, &ok).unwrap();
+    }
+
+    #[test]
+    fn module_needs_exports_and_cannot_contain_main() {
+        for code in [
+            "function helper() -> Int\n  returns 7",
+            "pub function main() -> Int\n  returns 0",
+        ] {
+            let typed = cortex::compile_check(code).unwrap();
+            assert!(generated_module_api("math", &typed).is_err());
+        }
+    }
+
+    #[test]
+    fn generated_api_preserves_public_signatures_and_excludes_private_helpers() {
+        let code = "pub function add(Int x, Int y) -> Int\n  returns x + hidden(y)\nfunction hidden(Int y) -> Int\n  returns y";
+        let typed = cortex::compile_check(code).unwrap();
+        let api = generated_module_api("calc", &typed).unwrap();
+        assert_eq!(api.name, "calc");
+        assert_eq!(api.functions.len(), 1);
+        assert_eq!(api.functions[0].name, "add");
+        assert_eq!(api.functions[0].params.len(), 2);
+    }
 }

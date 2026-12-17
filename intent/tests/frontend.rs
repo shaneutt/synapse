@@ -41,9 +41,26 @@ fn invalid_inputs_stop_before_expansion() {
 
     for invalid in [
         "application a:\n  args:\n    flag: --name String default \"oops\n  intent: demo",
+        "application a:\n  args:\n    flag: --port Int default high\n  intent: demo",
+        "application a:\n  environment:\n    - Bool trace from TRACE default yes\n  intent: demo",
         "application a:\n  args:\n    flag: --name String\n   intent: demo",
         "module demo:\n  pipeline run:\n    f(x) ->",
     ] {
         assert!(lex(invalid).and_then(|tokens| parse(&tokens)).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn invalid_bindings_are_rejected_before_the_expansion_mode_is_considered() {
+    for args in [
+        "flag: --value",
+        "positional: tags List<String>",
+        "verb: operation\n    flag: --operation",
+        "positional: key String\n  environment:\n    - String key from KEY",
+    ] {
+        let source = format!("application a:\n  args:\n    {args}\n  intent: report");
+        let program = parse(&lex(&source).unwrap()).unwrap();
+        let error = validate_for_expansion(&program).unwrap_err();
+        assert_eq!(expand(&program).unwrap_err(), error);
     }
 }

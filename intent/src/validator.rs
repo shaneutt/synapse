@@ -1,8 +1,11 @@
 use std::collections::HashSet;
 
+use cortex::token::TokenKind;
+
 use crate::{
     ast::{Application, CapabilityKind, IntentProgram},
     error::IntentError,
+    prompt,
 };
 
 /// Validates an [`IntentProgram`] for structural correctness.
@@ -16,6 +19,8 @@ use crate::{
 /// 6. Application property references resolve to declared capabilities.
 /// 7. Application descriptions are non-empty.
 /// 8. Applications have at least one property (when structured).
+/// 9. Application arguments and environment bindings are distinct, valid Synapse identifiers with type `String`, `Bool`
+///    or `Int`.
 ///
 /// # Errors
 ///
@@ -44,7 +49,7 @@ pub fn validate(program: &IntentProgram) -> Vec<IntentError> {
     check_type_references(program, &mut errors);
     check_missing_intents(program, &mut errors);
     for app in &program.applications {
-        check_application_capabilities(app, &mut errors);
+        check_application(app, &mut errors);
     }
 
     errors
@@ -67,6 +72,18 @@ pub fn validate(program: &IntentProgram) -> Vec<IntentError> {
 /// let unsupported = source.replace("  intent:", "  capabilities:\n    missing: new crate\n  intent:");
 /// assert!(validate_for_expansion(&parse(&lex(&unsupported).unwrap()).unwrap()).is_err());
 /// ```
+///
+/// Arguments and environment bindings share the generated `main` signature.
+///
+/// ```
+/// # use intent::{lexer::lex, parser::parse, validator::validate_for_expansion};
+/// let source = "application demo:\n  args:\n    flag: --limit Int default -1\n  environment:\n    - Bool trace from TRACE default false\n  intent: report";
+/// let check = |s: &str| validate_for_expansion(&parse(&lex(s).unwrap()).unwrap());
+/// check(source).unwrap();
+/// assert!(check(&source.replace("Bool trace", "Bool limit")).is_err());
+/// assert!(check(&source.replace("Bool trace", "List<Int> trace")).is_err());
+/// assert!(check(&source.replace("--limit", "--value")).is_err());
+/// ```
 pub fn validate_for_expansion(program: &IntentProgram) -> Result<(), IntentError> {
     require_valid(validate(program))
 }
@@ -74,7 +91,7 @@ pub fn validate_for_expansion(program: &IntentProgram) -> Result<(), IntentError
 /// Applies application validation to direct calls to the model client.
 pub(crate) fn validate_application(app: &Application) -> Result<(), IntentError> {
     let mut errors = Vec::new();
-    check_application_capabilities(app, &mut errors);
+    check_application(app, &mut errors);
     require_valid(errors)
 }
 
@@ -212,8 +229,36 @@ fn check_missing_intents(program: &IntentProgram, errors: &mut Vec<IntentError>)
     }
 }
 
-/// Validates application capability declarations and structured intent.
-fn check_application_capabilities(app: &Application, errors: &mut Vec<IntentError>) {
+/// Checks the same signature used for prompting and checking the generated entry point.
+fn check_application_parameters(app: &Application, errors: &mut Vec<IntentError>) {
+    let mut seen = HashSet::new();
+    for (ty, name) in prompt::main_parameters(app) {
+        if !seen.insert(name) {
+            errors.push(IntentError::DuplicateName {
+                kind: "application binding".to_owned(),
+                name: name.to_owned(),
+            });
+        }
+        // Intent and Synapse have different keywords. Require the complete
+        // binding to lex as one identifier, even for hand-built ASTs.
+        let valid = cortex::lexer::lex(name).is_ok_and(
+            |tokens| matches!(tokens.first().map(|token| &token.kind), Some(TokenKind::Identifier(id)) if id == name),
+        );
+        if !valid {
+            errors.push(IntentError::InvalidBinding { name: name.to_owned() });
+        }
+        if !matches!(ty, "Int" | "Bool" | "String") {
+            errors.push(IntentError::UnsupportedBindingType {
+                name: name.to_owned(),
+                ty: ty.to_owned(),
+            });
+        }
+    }
+}
+
+/// Validates the entry point, capability declarations and structured intent.
+fn check_application(app: &Application, errors: &mut Vec<IntentError>) {
+    check_application_parameters(app, errors);
     let mut cap_names = HashSet::new();
     for cap in &app.capabilities {
         if cap.kind == CapabilityKind::NewCrate {
@@ -290,6 +335,44 @@ mod tests {
         );
         let errors = validate(&prog);
         assert!(errors.is_empty(), "expected no errors, got {errors:?}");
+    }
+
+    #[test]
+    fn application_bindings_share_the_generated_signature() {
+        let source = "application a:\n  args:\n    verb: action\n    flag: --verbose\n    flag: --port Int default 8080\n    positional: file String\n  environment:\n    - Bool trace from TRACE default false\n  intent: report";
+        assert!(validate(&parse_intent(source)).is_empty());
+        for (original, duplicate) in [
+            ("--verbose", "--action"),
+            ("--port", "--verbose"),
+            ("file String", "port String"),
+            ("Bool trace", "Bool file"),
+        ] {
+            let program = parse_intent(&source.replace(original, duplicate));
+            assert!(matches!(
+                validate(&program).as_slice(),
+                [IntentError::DuplicateName { .. }]
+            ));
+            assert!(validate_application(&program.applications[0]).is_err());
+        }
+        for (original, unsupported) in [
+            ("--port Int", "--port Number"),
+            ("file String", "file List<Int>"),
+            ("Bool trace", "List<String> trace"),
+        ] {
+            let program = parse_intent(&source.replace(original, unsupported));
+            assert!(matches!(
+                validate(&program).as_slice(),
+                [IntentError::UnsupportedBindingType { .. }]
+            ));
+        }
+        for invalid in ["value", "returns", "foo bar", "true", ""] {
+            let mut program = parse_intent(source);
+            program.applications[0].args.verb = Some(invalid.to_owned());
+            assert!(matches!(
+                validate(&program).as_slice(),
+                [IntentError::InvalidBinding { .. }]
+            ));
+        }
     }
 
     #[test]
@@ -749,7 +832,7 @@ application weather:
     // Test Utilities
     // ---------------------------------------------------------------------------
 
-    /// Lexes, parses an intent source into an IntentProgram.
+    /// Lexes and parses Intent source into an `IntentProgram`.
     fn parse_intent(source: &str) -> IntentProgram {
         let tokens = lex(source).unwrap();
         parse(&tokens).unwrap()
