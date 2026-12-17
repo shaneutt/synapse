@@ -5,20 +5,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
 };
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Test Utilities
 // ---------------------------------------------------------------------------
 
-/// Returns the workspace root (one level up from cortex's CARGO_MANIFEST_DIR).
+/// Returns the workspace root (one level up from cortex's `CARGO_MANIFEST_DIR`).
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned()
 }
@@ -35,9 +28,9 @@ fn compile_and_run(rel_path: &str) -> String {
     let typed = cortex::checker::check(&ast).unwrap_or_else(|e| panic!("type error: {e}"));
     let rust = cortex::emitter::emit(&typed);
 
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_rs = std::env::temp_dir().join(format!("synapse_test_{id}.rs"));
-    let tmp_bin = std::env::temp_dir().join(format!("synapse_test_{id}"));
+    let dir = tempfile::tempdir().unwrap();
+    let tmp_rs = dir.path().join("program.rs");
+    let tmp_bin = dir.path().join("program");
     fs::write(&tmp_rs, &rust).unwrap();
 
     let status = Command::new("rustc")
@@ -126,14 +119,13 @@ fn multifile_compiles_and_runs() {
     let main_typed = cortex::checker::check_with_modules(&main_ast, &modules).expect("check main with modules");
     let main_rust = cortex::emitter::emit(&main_typed);
 
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!("synapse_multifile_{id}"));
-    fs::create_dir_all(&tmp_dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let tmp_dir = dir.path();
 
     fs::write(tmp_dir.join("math.rs"), &math_rust).unwrap();
     fs::write(tmp_dir.join("main.rs"), &main_rust).unwrap();
 
-    let tmp_bin = std::env::temp_dir().join(format!("synapse_multifile_bin_{id}"));
+    let tmp_bin = tmp_dir.join("program");
     let status = Command::new("rustc")
         .arg(tmp_dir.join("main.rs"))
         .arg("-o")
@@ -150,7 +142,36 @@ fn multifile_compiles_and_runs() {
 
     let result = String::from_utf8(output.stdout).unwrap().trim().to_owned();
     assert_eq!(result, "3628800", "math.factorial(10) = 3628800");
+}
 
-    drop(fs::remove_dir_all(&tmp_dir));
-    drop(fs::remove_file(&tmp_bin));
+#[test]
+fn simultaneous_compiles_keep_inputs_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("tmp");
+    fs::create_dir(&shared).unwrap();
+    let sentinel = shared.join("synapse_output.rs");
+    fs::write(&sentinel, "unchanged").unwrap();
+    let mut children = Vec::new();
+    for value in [1, 2] {
+        let source = dir.path().join(format!("case{value}.synapse"));
+        let binary = dir.path().join(format!("bin{value}"));
+        fs::write(&source, format!("function main() -> Int\n  returns {value}\n")).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_cortex"))
+            .env("TMPDIR", &shared)
+            .arg("compile")
+            .arg(source)
+            .arg("-o")
+            .arg(&binary)
+            .spawn()
+            .unwrap();
+        children.push((child, binary, value));
+    }
+    for (mut child, binary, value) in children {
+        assert!(child.wait().unwrap().success());
+        let output = Command::new(binary).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, format!("{value}\n").as_bytes());
+    }
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "unchanged");
+    assert_eq!(fs::read_dir(shared).unwrap().count(), 1);
 }

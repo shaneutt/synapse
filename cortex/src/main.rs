@@ -1,7 +1,12 @@
 #![deny(unsafe_code)]
 //! Cortex CLI: the Synapse compiler binary.
 
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 use clap::{Parser, Subcommand};
 
@@ -80,15 +85,7 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             let source = fs::read_to_string(&file)?;
             let rust = compile_to_rust(&source)?;
 
-            let tmp = std::env::temp_dir().join("synapse_output.rs");
-            fs::write(&tmp, &rust)?;
-
-            let status = Command::new("rustc").arg(&tmp).arg("-o").arg(&output).status()?;
-
-            if !status.success() {
-                return Err("rustc compilation failed".into());
-            }
-            Ok(())
+            compile_native(&rust, &output)
         },
     }
 }
@@ -103,4 +100,37 @@ fn compile_to_rust(source: &str) -> Result<String, Box<dyn std::error::Error>> {
     let ast = cortex::parser::parse(&tokens)?;
     let typed = cortex::checker::check(&ast)?;
     Ok(cortex::emitter::emit(&typed))
+}
+
+/// Give each invocation its own input stream and reap the compiler even
+/// when it stops reading before all of the source has been sent.
+fn compile_native(rust: &str, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut child = Command::new("rustc")
+        .args(["--crate-name", "synapse_output", "-", "-o"])
+        .arg(output)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing rustc stdin"))
+        .and_then(|mut input| input.write_all(rust.as_bytes()));
+    if !child.wait()?.success() {
+        return Err("rustc compilation failed".into());
+    }
+    written?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_compiler_propagates_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("bad");
+        assert!(compile_native("fn missing_main() {}", &output).is_err());
+        assert!(!output.exists());
+    }
 }

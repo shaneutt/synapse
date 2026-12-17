@@ -122,9 +122,8 @@ Key details:
 cortex compile weather.synapse -o weather
 ```
 
-This writes the emitted Rust to a temp file and
-invokes `rustc` on it, producing the `weather`
-binary.
+Cortex streams the emitted Rust to `rustc` through standard input.
+Concurrent compilations use independent streams.
 
 ## Step 5: Run
 
