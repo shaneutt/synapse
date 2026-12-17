@@ -4,7 +4,7 @@ use cortex::{
     ast::Type,
     module::{FunctionSig, ModuleApi},
 };
-use intent::ast::{CapabilityDef, CapabilityKind};
+use intent::ast::CapabilityDef;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -14,7 +14,28 @@ use intent::ast::{CapabilityDef, CapabilityKind};
 ///
 /// Returns a map from capability name to its [`ModuleApi`]. The API
 /// is used in the LLM prompt so the model knows exactly what
-/// functions are available from each capability.
+/// functions are available from each capability. Rust files expose
+/// one-line public free functions taking `i64`, `bool`, `String` or `&str`.
+/// They may return an owned scalar or unit. Unit becomes the integer zero.
+///
+/// ```
+/// # use axon::capabilities::resolve_capability_apis;
+/// # use intent::ast::{CapabilityDef, CapabilityKind};
+/// # let tmp = tempfile::tempdir()?;
+/// std::fs::write(
+///     tmp.path().join("helper.rs"),
+///     "pub fn f(n: i32) -> i32 { n }",
+/// )?;
+/// let cap = CapabilityDef {
+///     name: "helper".into(),
+///     kind: CapabilityKind::Import {
+///         path: Some("helper.rs".into()),
+///     },
+/// };
+/// let apis = resolve_capability_apis(tmp.path(), &[cap])?;
+/// assert!(apis["helper"].functions.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -38,80 +59,19 @@ pub fn resolve_capability_apis(
     dir: &Path,
     capabilities: &[CapabilityDef],
 ) -> Result<HashMap<String, ModuleApi>, Box<dyn Error>> {
-    tracing::debug!(count = capabilities.len(), "resolving capability APIs");
-
-    let mut apis = HashMap::new();
-
-    for cap in capabilities {
-        let api = resolve_single(dir, cap)?;
-        tracing::info!(
-            name = %cap.name,
-            functions = api.functions.len(),
-            "resolved capability API"
-        );
-        apis.insert(cap.name.clone(), api);
-    }
-
-    Ok(apis)
-}
-
-// ---------------------------------------------------------------------------
-// Per-Kind Resolution
-// ---------------------------------------------------------------------------
-
-/// Resolves the API for a single capability based on its kind.
-fn resolve_single(dir: &Path, cap: &CapabilityDef) -> Result<ModuleApi, Box<dyn Error>> {
-    match &cap.kind {
-        CapabilityKind::Import { path } => resolve_import(dir, &cap.name, path.as_deref()),
-        CapabilityKind::ImportRustCrate { .. } | CapabilityKind::NewModule | CapabilityKind::NewCrate => {
-            Ok(empty_api(&cap.name))
-        },
-    }
-}
-
-/// Resolves a bare or path-qualified import by name.
-///
-/// Resolution order for bare imports (no explicit path):
-/// 1. If name is `builtins` -> built-in functions
-/// 2. If `src/<name>.synapse` exists -> synapse module
-/// 3. If `src/<name>.rs` exists -> rust module
-/// 4. Error: cannot resolve
-///
-/// When an explicit path is provided, the extension determines
-/// the type: `.synapse` -> synapse module, `.rs` -> rust module.
-fn resolve_import(dir: &Path, name: &str, path: Option<&str>) -> Result<ModuleApi, Box<dyn Error>> {
-    if let Some(explicit_path) = path {
-        tracing::info!(name, path = explicit_path, "resolving import with explicit path");
-        if explicit_path.ends_with(".synapse") {
-            return resolve_synapse_module(dir, name, explicit_path);
-        } else if explicit_path.ends_with(".rs") {
-            return resolve_rust_module(dir, name, explicit_path);
-        }
-        return Err(format!("cannot determine type for import path '{explicit_path}'").into());
-    }
-
-    if name == "builtins" {
-        tracing::info!("resolving builtins import");
-        return Ok(builtin_api(name));
-    }
-
-    let synapse_path = format!("src/{name}.synapse");
-    if dir.join(&synapse_path).exists() {
-        tracing::info!(name, path = %synapse_path, "resolved import as synapse module");
-        return resolve_synapse_module(dir, name, &synapse_path);
-    }
-
-    let rs_path = format!("src/{name}.rs");
-    if dir.join(&rs_path).exists() {
-        tracing::info!(name, path = %rs_path, "resolved import as rust module");
-        return resolve_rust_module(dir, name, &rs_path);
-    }
-
-    Err(format!("cannot resolve import '{name}': no src/{name}.synapse or src/{name}.rs found").into())
+    let mut modules = crate::modules::Modules::default();
+    modules.capabilities(dir, capabilities, &mut crate::cache::CacheManifest::default())?;
+    Ok(capabilities
+        .iter()
+        .map(|cap| {
+            let api = modules.apis.remove(&cap.name).unwrap_or_else(|| empty_api(&cap.name));
+            (cap.name.clone(), api)
+        })
+        .collect())
 }
 
 /// Returns the built-in synapse API (print, `http_get`, concat).
-fn builtin_api(name: &str) -> ModuleApi {
+pub(crate) fn builtin_api(name: &str) -> ModuleApi {
     ModuleApi {
         values: vec![],
         name: name.to_owned(),
@@ -144,130 +104,95 @@ fn empty_api(name: &str) -> ModuleApi {
     }
 }
 
-/// Compiles a `.synapse` file and extracts its public API.
-fn resolve_synapse_module(dir: &Path, name: &str, path: &str) -> Result<ModuleApi, Box<dyn Error>> {
-    let full_path = dir.join(path);
-    tracing::info!(
-        module = name,
-        path = %full_path.display(),
-        "compiling synapse module for API extraction"
-    );
-
-    let source = std::fs::read_to_string(&full_path)
-        .map_err(|e| format!("cannot read synapse module '{}': {e}", full_path.display()))?;
-
-    let tokens = cortex::lexer::lex(&source)?;
-    let ast = cortex::parser::parse(&tokens)?;
-    let typed = cortex::checker::check(&ast)?;
-
-    Ok(cortex::module::extract_api(name, &typed))
-}
-
-/// Extracts `pub fn` signatures from a `.rs` file using simple
-/// line-by-line pattern matching.
-fn resolve_rust_module(dir: &Path, name: &str, path: &str) -> Result<ModuleApi, Box<dyn Error>> {
-    let full_path = dir.join(path);
-    tracing::info!(
-        module = name,
-        path = %full_path.display(),
-        "extracting pub fn signatures from Rust module"
-    );
-
-    let source = std::fs::read_to_string(&full_path)
-        .map_err(|e| format!("cannot read rust module '{}': {e}", full_path.display()))?;
-
-    let functions = extract_rust_pub_fns(&source);
-    Ok(ModuleApi {
-        values: vec![],
-        name: name.to_owned(),
-        functions,
-    })
-}
-
-/// Parses `pub fn` signatures from Rust source lines.
-///
-/// Matches lines of the form:
-/// `pub fn name(params) -> ReturnType {`
-///
-/// Parameter types are kept as opaque strings mapped to
-/// [`Type::Str`] since Synapse cannot represent arbitrary
-/// Rust types.
-///
-/// [`Type::Str`]: cortex::ast::Type::Str
-fn extract_rust_pub_fns(source: &str) -> Vec<FunctionSig> {
-    let mut sigs = Vec::new();
-
+/// Read simple one-line public signatures. Expose only functions callable
+/// with Synapse scalar values. Borrowed strings and unit results require
+/// adapters because the emitter passes owned strings and expects a result.
+pub(crate) fn rust_module(source: String) -> (Vec<FunctionSig>, String) {
+    let mut functions = Vec::new();
+    let mut adapters = String::new();
     for line in source.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("pub fn ") {
-            if let Some(sig) = parse_rust_fn_sig(rest) {
-                sigs.push(sig);
-            }
+        let Some(signature) = line.trim().strip_prefix("pub fn ") else {
+            continue;
+        };
+        let Some((name, rest)) = signature.split_once('(') else {
+            continue;
+        };
+        let Some((params, result)) = rest.split_once(')') else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            continue;
         }
+        let Some(parameters) = rust_parameters(params) else {
+            continue;
+        };
+        let result = result.split('{').next().unwrap_or_default().trim();
+        let result = result.strip_prefix("->").map_or(result, str::trim);
+        let unit = result.is_empty() || result == "()";
+        let return_type = if unit {
+            Type::Int
+        } else if let Some(ty) = scalar_type(result) {
+            ty
+        } else {
+            continue;
+        };
+        let mut args = Vec::new();
+        let mut signature = Vec::new();
+        if unit || parameters.iter().any(|(_, ty)| *ty == "&str") {
+            for (index, (_, ty)) in parameters.iter().enumerate() {
+                let (native, borrow) = if *ty == "&str" { ("String", "&") } else { (*ty, "") };
+                signature.push(format!("arg{index}: {native}"));
+                args.push(format!("{borrow}arg{index}"));
+            }
+            let (ty, suffix) = if unit { ("i64", "; 0") } else { (result, "") };
+            adapters.push_str(&format!(
+                "pub fn {name}({}) -> {ty} {{ __implementation::{name}({}){suffix} }}\n",
+                signature.join(", "),
+                args.join(", ")
+            ));
+        }
+        functions.push(FunctionSig {
+            name: name.to_owned(),
+            params: parameters
+                .into_iter()
+                .map(|(arg, ty)| (arg.to_owned(), scalar_type(ty).unwrap_or(Type::Str)))
+                .collect(),
+            return_type,
+        });
     }
-
-    sigs
-}
-
-/// Attempts to parse a single Rust function signature after `pub fn `.
-///
-/// Expects the form `name(params) -> Type` or `name(params)`.
-fn parse_rust_fn_sig(s: &str) -> Option<FunctionSig> {
-    let paren_open = s.find('(')?;
-    let name = s[..paren_open].trim().to_owned();
-
-    let paren_close = s.find(')')?;
-    let params_str = &s[paren_open + 1..paren_close];
-
-    let params = parse_rust_params(params_str);
-
-    let after_parens = s[paren_close + 1..].trim();
-    let return_type = if let Some(ret) = after_parens.strip_prefix("->") {
-        rust_type_to_synapse(ret.trim().trim_end_matches(['{', ' ']))
+    if adapters.is_empty() {
+        (functions, source)
     } else {
-        Type::Int
-    };
-
-    Some(FunctionSig {
-        name,
-        params,
-        return_type,
-    })
+        (
+            functions,
+            format!("mod __implementation {{\n{source}\n}}\npub use self::__implementation::*;\n{adapters}"),
+        )
+    }
 }
 
-/// Parses comma-separated Rust function parameters.
-///
-/// Each parameter is expected as `name: Type`. Self parameters
-/// are skipped.
-fn parse_rust_params(s: &str) -> Vec<(String, Type)> {
-    if s.trim().is_empty() {
-        return Vec::new();
-    }
-
-    s.split(',')
-        .filter_map(|part| {
-            let part = part.trim();
-            if part.starts_with('&') && part.contains("self") || part == "self" || part == "mut self" {
+/// Unsupported types and methods must never be advertised as callable free functions.
+fn rust_parameters(parameters: &str) -> Option<Vec<(&str, &str)>> {
+    parameters
+        .split_terminator(',')
+        .map(|part| {
+            let (binding, ty) = part.split_once(':')?;
+            let ty = ty.trim();
+            if scalar_type(ty).is_none() && ty != "&str" {
                 return None;
             }
-
-            let colon = part.find(':')?;
-            let name = part[..colon].trim().to_owned();
-            let ty_str = part[colon + 1..].trim();
-            Some((name, rust_type_to_synapse(ty_str)))
+            Some((binding.trim(), ty))
         })
         .collect()
 }
 
-/// Maps a Rust type string to the closest Synapse [`Type`].
-///
-/// [`Type`]: cortex::ast::Type
-fn rust_type_to_synapse(ty: &str) -> Type {
-    let ty = ty.trim().trim_start_matches('&').trim_start_matches("mut ").trim();
+/// Scalar types with matching representations on both sides of a call.
+fn scalar_type(ty: &str) -> Option<Type> {
     match ty {
-        "i64" | "i32" | "usize" | "isize" | "u64" | "u32" => Type::Int,
-        "bool" => Type::Bool,
-        _ => Type::Str,
+        "i64" => Some(Type::Int),
+        "bool" => Some(Type::Bool),
+        "String" => Some(Type::Str),
+        _ => None,
     }
 }
 
@@ -277,6 +202,8 @@ fn rust_type_to_synapse(ty: &str) -> Type {
 
 #[cfg(test)]
 mod tests {
+    use intent::ast::CapabilityKind;
+
     use super::*;
 
     #[test]
@@ -402,30 +329,26 @@ mod tests {
 
     #[test]
     fn extract_rust_pub_fns_handles_no_return() {
-        let fns = extract_rust_pub_fns("pub fn init() {\n}\n");
+        let (fns, source) = rust_module("pub fn init() {\n}\n".into());
+        assert!(source.contains("__implementation::init(); 0"));
         assert_eq!(fns.len(), 1, "one function found");
         assert_eq!(fns[0].name, "init");
         assert_eq!(fns[0].return_type, Type::Int, "no return type defaults to Int");
     }
 
     #[test]
-    fn extract_rust_pub_fns_skips_self_params() {
-        let fns = extract_rust_pub_fns("pub fn method(&self, x: i64) -> bool {\n}\n");
-        assert_eq!(fns.len(), 1);
-        assert_eq!(fns[0].params.len(), 1, "self param is skipped");
-        assert_eq!(fns[0].params[0].0, "x");
-        assert_eq!(fns[0].params[0].1, Type::Int);
-        assert_eq!(fns[0].return_type, Type::Bool);
+    fn rust_signatures_exclude_methods_and_unsupported_types() {
+        let (fns, _) = rust_module("pub fn method(&self, x: i64) -> bool { true }\npub fn bump(x: i32) -> i32 { x + 1 }\npub fn bytes() -> Vec<u8> { vec![] }".into());
+        assert!(fns.is_empty());
     }
 
     #[test]
     fn rust_type_mapping() {
-        assert_eq!(rust_type_to_synapse("i64"), Type::Int);
-        assert_eq!(rust_type_to_synapse("i32"), Type::Int);
-        assert_eq!(rust_type_to_synapse("bool"), Type::Bool);
-        assert_eq!(rust_type_to_synapse("String"), Type::Str);
-        assert_eq!(rust_type_to_synapse("&str"), Type::Str);
-        assert_eq!(rust_type_to_synapse("Vec<u8>"), Type::Str, "unknown types map to Str");
+        assert_eq!(scalar_type("i64"), Some(Type::Int));
+        assert_eq!(scalar_type("i32"), None);
+        assert_eq!(scalar_type("bool"), Some(Type::Bool));
+        assert_eq!(scalar_type("String"), Some(Type::Str));
+        assert_eq!(scalar_type("Vec<u8>"), None);
     }
 
     #[test]

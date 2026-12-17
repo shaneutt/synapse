@@ -73,7 +73,7 @@ my-project/
 ### `axon build [--no-llm] [--force]`
 
 Compile the project to a binary. The output binary is
-placed in the project root, named after the project.
+written to `target/bin/<project-name>`.
 
 | Flag | Description |
 |------|-------------|
@@ -88,8 +88,21 @@ axon build --force
 
 ### `axon check [--no-llm]`
 
-Type-check the project without compiling. Expands
-`.intent` files if the entry file is `.intent`.
+Check the entry and its transitive imports without emitting
+Rust or invoking a compiler. Both `check` and `build` ignore
+unimported sibling files. Every declared application import
+is resolved so its API is available during expansion.
+The project has one module namespace. Axon rejects two implicit
+imports with the same name from different directories. An explicit
+capability path binds that name throughout the project.
+
+For Rust source imports, put each public free function signature
+on one line. Use `i64`, `bool` or `String` for scalar arguments and
+results. Parameters can also borrow `&str`. Unit results map to
+zero. Methods and unsupported types are excluded from the API.
+
+Applications require a model, so `--no-llm` rejects them even
+when an earlier model expansion is cached.
 
 | Flag | Description |
 |------|-------------|
@@ -124,8 +137,8 @@ it to stdout. Does not compile the result.
 | `--no-llm` | Disable LLM fallback (templates only) |
 
 ```console
-axon expand examples/intent/math.intent
-axon expand examples/intent/math.intent --no-llm
+axon expand examples/intent/modules/math.intent
+axon expand examples/intent/modules/math.intent --no-llm
 ```
 
 To compile the expanded output:
@@ -144,6 +157,12 @@ inside the project directory. The cache stores:
   in `manifest.toml`
 - Cached intent expansions in `expanded/`
 
-A build is skipped when the source hash matches the
-manifest and the binary exists on disk. Use
-`--force` to bypass the cache.
+Axon skips a native build when the selected entry, project
+identity, expansion mode, source files, import resolution and
+executable still match the last successful build. Projects
+using Rust crates defer dependency checks to Cargo.
+
+Expansion records include the full entry path, inputs and all
+generated modules. A check can populate the expansion cache.
+Only a successful build updates the binary manifest. Use
+`--force` to clear both caches before building.

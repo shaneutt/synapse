@@ -10,5 +10,6 @@ pub mod build;
 pub mod cache;
 /// Capability API resolution for LLM prompts.
 pub mod capabilities;
+mod modules;
 /// Project configuration loaded from `synapse.toml`.
 pub mod project;

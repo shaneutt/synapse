@@ -104,11 +104,17 @@ Build flow:
 
 1. Load `synapse.toml`
 2. Check cache (skip if up-to-date)
-3. Resolve entry file (expand `.intent` if needed)
-4. Run cortex pipeline (lex, parse, check, emit)
-5. Write emitted Rust to a temp file
-6. Invoke `rustc` to produce the binary
-7. Update the cache manifest
+3. Parse the entry and resolve imports in dependency order
+4. Expand Intent if needed, reusing the checked tree on a
+   cache miss and checking restored code on a hit
+5. Emit Rust for the checked entry and dependencies under
+   `target/rust/`, declaring each module once at the root
+6. Use Cargo for Rust crate dependencies or `rustc` otherwise
+7. Record the exact input digests after successful compilation
+
+`axon check` shares steps 3 and 4. It always checks current
+inputs, even when a binary is up to date. Sibling files are
+loaded only through imports. Cycles produce a diagnostic.
 
 ## Crate Dependencies
 

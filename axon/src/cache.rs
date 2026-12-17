@@ -1,12 +1,18 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
+use intent::llm::ExpandedApplication;
 use sha2::{Digest, Sha256};
 
 use crate::project::ProjectConfig;
+
+/// Distinguishes simultaneous writes within this process.
+static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
 
 /// Cache directory name, created next to `synapse.toml`.
 const CACHE_DIR: &str = ".synapse-cache";
@@ -32,6 +38,22 @@ const EXPANDED_DIR: &str = "expanded";
 /// ```
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CacheManifest {
+    /// Active entry of this successful build, including its directory.
+    #[serde(default)]
+    pub entry: String,
+    /// Project version recorded at the start of compilation.
+    #[serde(default)]
+    pub version: String,
+    /// Whether the intent compiler was allowed to use a model.
+    #[serde(default)]
+    pub use_llm: bool,
+    /// Cargo owns freshness of its dependency graph.
+    #[serde(default)]
+    pub uses_cargo: bool,
+    /// Higher priority import candidates absent at resolution time.
+    #[serde(default)]
+    pub absent: Vec<PathBuf>,
+
     /// SHA-256 hex digest of each source file, keyed by relative path.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
@@ -43,6 +65,25 @@ pub struct CacheManifest {
     /// SHA-256 hex digest of the emitted Rust source.
     #[serde(default)]
     pub output: OutputHashes,
+}
+
+impl CacheManifest {
+    /// Start a new build record with the exact entry bytes being compiled.
+    pub(crate) fn new(config: &ProjectConfig, source: &str, use_llm: bool) -> Self {
+        let mut record = Self {
+            entry: config.build.entry.clone(),
+            version: config.project.version.clone(),
+            use_llm,
+            ..Self::default()
+        };
+        let inputs = if record.entry.ends_with(".intent") {
+            &mut record.intent
+        } else {
+            &mut record.files
+        };
+        inputs.insert(record.entry.clone(), hash_string(source));
+        record
+    }
 }
 
 /// Hashes for the compiler output artifacts.
@@ -149,7 +190,20 @@ pub fn save_manifest(dir: &Path, manifest: &CacheManifest) -> Result<(), Box<dyn
     let cd = cache_dir(dir);
     fs::create_dir_all(&cd)?;
     let text = toml::to_string_pretty(manifest)?;
-    fs::write(manifest_path(dir), text)?;
+    write_record(&manifest_path(dir), &text)
+}
+
+/// Keep readers on the previous complete record until the replacement is ready.
+fn write_record(path: &Path, text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let id = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file.write_all(text.as_bytes());
+    drop(file);
+    if let Err(error) = result.and_then(|()| fs::rename(&tmp, path)) {
+        drop(fs::remove_file(tmp));
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -171,105 +225,132 @@ pub fn clear_cache(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 // Up-to-date check
 // ---------------------------------------------------------------------------
 
-/// Returns `true` when all source hashes match the manifest and the
-/// binary exists on disk.
+/// Checks the last successful build against its project, inputs and executable.
+/// Projects using Cargo defer dependency checks to Cargo.
 ///
-/// ```no_run
-/// # use axon::cache::is_up_to_date;
-/// # use axon::project::ProjectConfig;
-/// // Checks file hashes against the stored manifest.
-/// let config: ProjectConfig = toml::from_str(
-///     r#"
-/// [project]
-/// name = "demo"
-/// version = "0.1.0"
-/// [build]
-/// entry = "src/main.synapse"
-/// "#,
-/// )
-/// .unwrap();
-/// let fresh = is_up_to_date(std::path::Path::new("."), &config);
+/// ```
+/// # use axon::{cache::is_up_to_date, project::{load_config, scaffold}};
+/// # let dir = tempfile::tempdir()?;
+/// let project = dir.path().join("demo");
+/// scaffold(&project)?;
+/// let config = load_config(&project)?;
+/// assert!(!is_up_to_date(&project, &config));
+/// axon::build::build(&project, &config, false, false)?;
+/// assert!(is_up_to_date(&project, &config));
+/// std::fs::write(project.join("src/main.synapse"), "bad input")?;
+/// assert!(!is_up_to_date(&project, &config));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn is_up_to_date(dir: &Path, config: &ProjectConfig) -> bool {
-    let Some(manifest) = load_manifest(dir) else {
+    matches_build(dir, config, None)
+}
+
+/// Check expansion policy too when the caller requests a particular build mode.
+pub(crate) fn matches_build(dir: &Path, config: &ProjectConfig, mode: Option<bool>) -> bool {
+    let Some(record) = load_manifest(dir) else {
         return false;
     };
-
-    let binary = PathBuf::from(&manifest.output.binary_path);
-    if !binary.exists() {
-        tracing::debug!("binary missing, rebuild required");
-        return false;
-    }
-
-    let entry_path = dir.join(&config.build.entry);
-    let entry_key = config.build.entry.clone();
-
-    if config.build.entry.ends_with(".intent") {
-        match manifest.intent.get(&entry_key) {
-            Some(cached_hash) => match hash_file(&entry_path) {
-                Ok(h) if &h == cached_hash => {},
-                _ => {
-                    tracing::debug!(file = %entry_key, "intent hash changed");
-                    return false;
-                },
-            },
-            None => return false,
-        }
-    } else {
-        match manifest.files.get(&entry_key) {
-            Some(cached_hash) => match hash_file(&entry_path) {
-                Ok(h) if &h == cached_hash => {},
-                _ => {
-                    tracing::debug!(file = %entry_key, "source hash changed");
-                    return false;
-                },
-            },
-            None => return false,
-        }
-    }
-
-    true
+    let output = crate::build::binary_path(dir, &config.project.name);
+    let is_intent = record.entry.ends_with(".intent");
+    let entry_hashes = if is_intent { &record.intent } else { &record.files };
+    !record.uses_cargo
+        && record.entry == config.build.entry
+        && record.version == config.project.version
+        && (!is_intent || mode.is_none_or(|use_llm| use_llm == record.use_llm))
+        && entry_hashes.contains_key(&record.entry)
+        && output == Path::new(&record.output.binary_path)
+        && record.absent.iter().all(|path| !dir.join(path).is_file())
+        && record
+            .files
+            .iter()
+            .chain(&record.intent)
+            .all(|(path, digest)| hash_file(&dir.join(path)).is_ok_and(|actual| actual == *digest))
+        && hash_file(&output).is_ok_and(|digest| digest == record.output.binary)
 }
 
 // ---------------------------------------------------------------------------
 // Intent expansion cache
 // ---------------------------------------------------------------------------
 
-/// Returns the path where a cached intent expansion is stored.
-fn expanded_path(dir: &Path, intent_entry: &str) -> PathBuf {
-    let stem = Path::new(intent_entry)
-        .file_stem()
-        .map_or_else(|| "unknown".to_owned(), |s| s.to_string_lossy().into_owned());
-    cache_dir(dir).join(EXPANDED_DIR).join(format!("{stem}.synapse"))
+/// Main source and its generated dependencies form one indivisible cache entry.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Expansion<S, M> {
+    /// Digest of the exact inputs used by expansion.
+    fingerprint: S,
+    /// Expanded entry point.
+    main: S,
+    /// Generated Synapse sources keyed by module name.
+    modules: M,
 }
 
-/// Loads a cached intent expansion if the intent source hash matches.
-///
-/// Returns `Some(synapse_source)` when the cached expansion is still
-/// valid, `None` otherwise.
+/// Full entry paths disambiguate equal filenames in different directories.
+fn expanded_path(dir: &Path, entry: &str) -> PathBuf {
+    cache_dir(dir)
+        .join(EXPANDED_DIR)
+        .join(format!("{}.toml", hash_string(entry)))
+}
+
+/// Restores the complete expansion independently of the build manifest.
+pub(crate) fn cached_application(dir: &Path, entry: &str, fingerprint: &str) -> Option<ExpandedApplication> {
+    let text = fs::read_to_string(expanded_path(dir, entry)).ok()?;
+    let cached: Expansion<String, HashMap<String, String>> = toml::from_str(&text).ok()?;
+    (cached.fingerprint == fingerprint).then_some(ExpandedApplication {
+        main_synapse: cached.main,
+        modules: cached.modules,
+    })
+}
+
+/// Store a complete expansion without certifying a new binary.
+pub(crate) fn store_application(
+    dir: &Path,
+    entry: &str,
+    fingerprint: &str,
+    app: &ExpandedApplication,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = expanded_path(dir, entry);
+    fs::create_dir_all(cache_dir(dir).join(EXPANDED_DIR))?;
+    let record = Expansion {
+        fingerprint,
+        main: app.main_synapse.as_str(),
+        modules: &app.modules,
+    };
+    write_record(&path, &toml::to_string(&record)?)
+}
+
+/// Returns a standalone expansion saved for the supplied source hash.
 pub fn load_cached_expansion(dir: &Path, intent_entry: &str, current_hash: &str) -> Option<String> {
-    let manifest = load_manifest(dir)?;
-    let cached_hash = manifest.intent.get(intent_entry)?;
-    if cached_hash != current_hash {
-        return None;
-    }
-    let path = expanded_path(dir, intent_entry);
-    fs::read_to_string(&path).ok()
+    cached_application(dir, intent_entry, current_hash).map(|app| app.main_synapse)
 }
 
-/// Stores an expanded `.synapse` source for a given intent entry.
+/// Stores a standalone expansion for the current entry file.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be written.
+/// Returns an error if the input cannot be read or the cache cannot be written.
+///
+/// ```
+/// # use axon::cache::{hash_string, load_cached_expansion, save_expansion};
+/// # let dir = tempfile::tempdir()?;
+/// for (name, text) in [("a/main.intent", "one"), ("b/main.intent", "two")] {
+///     let path = dir.path().join(name);
+///     std::fs::create_dir_all(path.parent().unwrap())?;
+///     std::fs::write(path, text)?;
+///     save_expansion(dir.path(), name, text)?;
+/// }
+/// assert_eq!(
+///     load_cached_expansion(dir.path(), "a/main.intent", &hash_string("one")).as_deref(),
+///     Some("one")
+/// );
+/// assert!(load_cached_expansion(dir.path(), "a/main.intent", &hash_string("two")).is_none());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn save_expansion(dir: &Path, intent_entry: &str, synapse_source: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let path = expanded_path(dir, intent_entry);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, synapse_source)?;
-    tracing::debug!(path = %path.display(), "cached intent expansion");
-    Ok(())
+    let digest = hash_file(&dir.join(intent_entry))?;
+    let app = ExpandedApplication {
+        main_synapse: synapse_source.to_owned(),
+        modules: HashMap::new(),
+    };
+    store_application(dir, intent_entry, &digest, &app)
 }
 
 // ---------------------------------------------------------------------------
@@ -387,168 +468,59 @@ mod tests {
     }
 
     #[test]
-    fn is_up_to_date_true_when_hashes_match() {
-        let dir = tempfile::tempdir().unwrap();
-        let src_dir = dir.path().join("src");
-        fs::create_dir_all(&src_dir).unwrap();
-        let entry = src_dir.join("main.synapse");
-        fs::write(&entry, "function main() -> Int\n  returns 0\n").unwrap();
-
-        let binary = dir.path().join("test");
-        fs::write(&binary, "fake binary").unwrap();
-
-        let mut manifest = CacheManifest::default();
-        manifest
-            .files
-            .insert("src/main.synapse".to_owned(), hash_file(&entry).unwrap());
-        manifest.output.binary_path = binary.to_string_lossy().into_owned();
-
-        save_manifest(dir.path(), &manifest).unwrap();
-
-        let config: ProjectConfig = toml::from_str(
-            r#"
-            [project]
-            name = "test"
-            version = "0.1.0"
-            [build]
-            entry = "src/main.synapse"
-            "#,
-        )
-        .unwrap();
-        assert!(
-            is_up_to_date(dir.path(), &config),
-            "must be up-to-date when hashes match"
-        );
+    fn freshness_requires_the_exact_project_inputs_and_binary() {
+        for entry in ["src/main.intent", "src/main.synapse"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("demo");
+            crate::project::scaffold(&root).unwrap();
+            let mut config = crate::project::load_config(&root).unwrap();
+            config.build.entry = entry.to_owned();
+            fs::write(root.join(entry), "source").unwrap();
+            let binary = crate::build::binary_path(&root, "demo");
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            let mut manifest = CacheManifest::new(&config, "source", true);
+            manifest.output.binary_path = binary.display().to_string();
+            manifest.output.binary = hash_string("binary");
+            manifest.files.insert("lib.synapse".into(), hash_string("library"));
+            manifest.absent.push("other.synapse".into());
+            save_manifest(&root, &manifest).unwrap();
+            fs::write(root.join("lib.synapse"), "library").unwrap();
+            assert!(!is_up_to_date(&root, &config));
+            fs::write(&binary, "binary").unwrap();
+            assert!(is_up_to_date(&root, &config));
+            assert_eq!(matches_build(&root, &config, Some(false)), entry.ends_with(".synapse"));
+            fs::write(root.join("other.synapse"), "new").unwrap();
+            assert!(!is_up_to_date(&root, &config));
+            fs::remove_file(root.join("other.synapse")).unwrap();
+            fs::write(root.join(entry), "edited").unwrap();
+            assert!(!is_up_to_date(&root, &config));
+            fs::write(root.join(entry), "source").unwrap();
+            config.project.name = "changed".into();
+            assert!(!is_up_to_date(&root, &config));
+            config.project.name = "demo".into();
+            assert!(is_up_to_date(&root, &config));
+            fs::write(&binary, "different").unwrap();
+            assert!(!is_up_to_date(&root, &config));
+            fs::write(&binary, "binary").unwrap();
+            fs::remove_file(root.join("lib.synapse")).unwrap();
+            assert!(!is_up_to_date(&root, &config));
+        }
     }
 
     #[test]
-    fn is_up_to_date_false_when_hash_differs() {
+    fn expansions_are_isolated_complete_and_independent_of_binary_freshness() {
         let dir = tempfile::tempdir().unwrap();
-        let src_dir = dir.path().join("src");
-        fs::create_dir_all(&src_dir).unwrap();
-        let entry = src_dir.join("main.synapse");
-        fs::write(&entry, "function main() -> Int\n  returns 0\n").unwrap();
-
-        let binary = dir.path().join("test");
-        fs::write(&binary, "fake binary").unwrap();
-
-        let mut manifest = CacheManifest::default();
-        manifest
-            .files
-            .insert("src/main.synapse".to_owned(), "stale_hash".to_owned());
-        manifest.output.binary_path = binary.to_string_lossy().into_owned();
-
-        save_manifest(dir.path(), &manifest).unwrap();
-
-        let config: ProjectConfig = toml::from_str(
-            r#"
-            [project]
-            name = "test"
-            version = "0.1.0"
-            [build]
-            entry = "src/main.synapse"
-            "#,
-        )
-        .unwrap();
-        assert!(!is_up_to_date(dir.path(), &config), "must be stale when hash differs");
-    }
-
-    #[test]
-    fn is_up_to_date_false_when_binary_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let src_dir = dir.path().join("src");
-        fs::create_dir_all(&src_dir).unwrap();
-        let entry = src_dir.join("main.synapse");
-        fs::write(&entry, "function main() -> Int\n  returns 0\n").unwrap();
-
-        let mut manifest = CacheManifest::default();
-        manifest
-            .files
-            .insert("src/main.synapse".to_owned(), hash_file(&entry).unwrap());
-        manifest.output.binary_path = dir.path().join("nonexistent").to_string_lossy().into_owned();
-
-        save_manifest(dir.path(), &manifest).unwrap();
-
-        let config: ProjectConfig = toml::from_str(
-            r#"
-            [project]
-            name = "test"
-            version = "0.1.0"
-            [build]
-            entry = "src/main.synapse"
-            "#,
-        )
-        .unwrap();
-        assert!(
-            !is_up_to_date(dir.path(), &config),
-            "must be stale when binary is missing"
-        );
-    }
-
-    #[test]
-    fn expansion_cache_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let intent_entry = "src/main.intent";
-        let intent_hash = hash_string("intent source");
-        let synapse_src = "function main() -> Int\n  returns 42\n";
-
-        let mut manifest = CacheManifest::default();
-        manifest.intent.insert(intent_entry.to_owned(), intent_hash.clone());
-        save_manifest(dir.path(), &manifest).unwrap();
-        save_expansion(dir.path(), intent_entry, synapse_src).unwrap();
-
-        let loaded = load_cached_expansion(dir.path(), intent_entry, &intent_hash);
-        assert_eq!(loaded.as_deref(), Some(synapse_src), "cached expansion must round-trip");
-    }
-
-    #[test]
-    fn expansion_cache_miss_on_changed_hash() {
-        let dir = tempfile::tempdir().unwrap();
-        let intent_entry = "src/main.intent";
-        let old_hash = hash_string("old intent");
-        let new_hash = hash_string("new intent");
-        let synapse_src = "function main() -> Int\n  returns 42\n";
-
-        let mut manifest = CacheManifest::default();
-        manifest.intent.insert(intent_entry.to_owned(), old_hash);
-        save_manifest(dir.path(), &manifest).unwrap();
-        save_expansion(dir.path(), intent_entry, synapse_src).unwrap();
-
-        let loaded = load_cached_expansion(dir.path(), intent_entry, &new_hash);
-        assert!(loaded.is_none(), "must miss when intent hash changed");
-    }
-
-    #[test]
-    fn is_up_to_date_intent_entry() {
-        let dir = tempfile::tempdir().unwrap();
-        let src_dir = dir.path().join("src");
-        fs::create_dir_all(&src_dir).unwrap();
-        let entry = src_dir.join("main.intent");
-        fs::write(&entry, "intent content").unwrap();
-
-        let binary = dir.path().join("test");
-        fs::write(&binary, "fake binary").unwrap();
-
-        let mut manifest = CacheManifest::default();
-        manifest
-            .intent
-            .insert("src/main.intent".to_owned(), hash_file(&entry).unwrap());
-        manifest.output.binary_path = binary.to_string_lossy().into_owned();
-        save_manifest(dir.path(), &manifest).unwrap();
-
-        let config: ProjectConfig = toml::from_str(
-            r#"
-            [project]
-            name = "test"
-            version = "0.1.0"
-            [build]
-            entry = "src/main.intent"
-            "#,
-        )
-        .unwrap();
-        assert!(
-            is_up_to_date(dir.path(), &config),
-            "must be up-to-date for intent entry"
-        );
+        let app = ExpandedApplication {
+            main_synapse: "import lib".into(),
+            modules: [("lib".to_owned(), "source".to_owned())].into(),
+        };
+        let root = dir.path();
+        store_application(root, "a/main.intent", "input", &app).unwrap();
+        store_application(root, "b/main.intent", "other", &app).unwrap();
+        assert!(load_manifest(root).is_none());
+        assert_eq!(cached_application(root, "a/main.intent", "input"), Some(app));
+        assert!(cached_application(root, "b/main.intent", "input").is_none());
+        fs::write(expanded_path(root, "a/main.intent"), "incomplete").unwrap();
+        assert!(cached_application(root, "a/main.intent", "input").is_none());
     }
 }

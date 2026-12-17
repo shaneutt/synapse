@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 //! Axon CLI: the Synapse build tool binary.
 
-use std::{ffi::OsString, fs, path::PathBuf, process::Command};
+use std::{ffi::OsString, path::PathBuf, process::Command};
 
 use axon::{build, project};
 use clap::{Parser, Subcommand};
@@ -96,8 +96,7 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             build::check_only(&dir, &config, !no_llm)
         },
         Cmd::Expand { file, no_llm } => {
-            let source = fs::read_to_string(&file)?;
-            let synapse = build::expand_intent_source(&source, !no_llm)?;
+            let synapse = build::expand_intent_file(&file, !no_llm)?;
             print!("{synapse}");
             Ok(())
         },

@@ -7,11 +7,15 @@ use std::{
 
 use cortex::{
     emitter::{AppEnvVar, AppFlag, AppMeta, AppPositional, CrateSpec},
-    module::ModuleMap,
+    typed_ast::TypedProgram,
 };
 use intent::ast::{Application, CapabilityKind};
 
-use crate::{cache, capabilities, project::ProjectConfig};
+use crate::{
+    cache::{self, CacheManifest},
+    modules::Modules,
+    project::ProjectConfig,
+};
 
 // ---------------------------------------------------------------------------
 // ResolvedEntry
@@ -98,267 +102,61 @@ fn create_target_dirs(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 pub fn build(dir: &Path, config: &ProjectConfig, use_llm: bool, force: bool) -> Result<(), Box<dyn std::error::Error>> {
     if force {
         cache::clear_cache(dir)?;
-    } else if cache::is_up_to_date(dir, config) {
+    } else if cache::matches_build(dir, config, Some(use_llm)) {
         eprintln!("up to date");
         return Ok(());
     }
 
+    let Prepared {
+        entry,
+        modules,
+        mut typed,
+        mut manifest,
+    } = prepare(dir, config, use_llm)?;
     create_target_dirs(dir)?;
-
     let stem = entry_stem(config);
-    let is_intent = config.build.entry.ends_with(".intent");
-
-    let resolved = resolve_entry(dir, config, use_llm)?;
-
-    if is_intent {
-        let synapse_path = dir.join(format!("target/synapse/{stem}.synapse"));
-        fs::write(&synapse_path, &resolved.synapse_source)?;
-        eprintln!("  synapse -> target/synapse/{stem}.synapse");
+    if config.build.entry.ends_with(".intent") {
+        fs::write(
+            dir.join(format!("target/synapse/{stem}.synapse")),
+            &entry.synapse_source,
+        )?;
+        write_generated(dir, &entry.generated_modules)?;
     }
-
-    let entry_dir = dir.join(&config.build.entry);
-    let src_dir = entry_dir.parent().unwrap_or(dir);
-
-    let mut module_apis = compile_modules(src_dir, &stem, dir)?;
-    compile_capability_modules(dir, &resolved.capabilities, &mut module_apis)?;
-    compile_generated_modules(dir, &resolved.generated_modules, &mut module_apis)?;
-
-    let tokens = cortex::lexer::lex(&resolved.synapse_source)?;
-    let ast = cortex::parser::parse(&tokens)?;
-    let typed = cortex::checker::check_with_modules(&ast, &module_apis)?;
-    let rust = match &resolved.app_meta {
+    modules.emit(dir, &mut typed)?;
+    let rust = match &entry.app_meta {
         Some(meta) => cortex::emitter::emit_with_application(&typed, meta),
         None => cortex::emitter::emit(&typed),
     };
-
-    let has_modules = !module_apis.is_empty();
-    let has_crate_deps = !resolved.rust_crates.is_empty();
-    let use_cargo = has_crate_deps;
-
-    if use_cargo || has_modules {
-        let main_rs_path = dir.join("target/rust/src/main.rs");
-        fs::write(&main_rs_path, &rust)?;
-        eprintln!("  rust -> target/rust/src/main.rs");
+    let path = if manifest.uses_cargo || !modules.apis.is_empty() {
+        dir.join("target/rust/src/main.rs")
     } else {
-        let rust_path = dir.join(format!("target/rust/{stem}.rs"));
-        fs::write(&rust_path, &rust)?;
-        eprintln!("  rust -> target/rust/{stem}.rs");
-    }
+        dir.join(format!("target/rust/{stem}.rs"))
+    };
+    fs::write(&path, &rust)?;
+    eprintln!("  rust -> {}", path.display());
 
     let output = binary_path(dir, &config.project.name);
-
-    if use_cargo {
-        compile_with_cargo(dir, &config.project.name, &resolved.rust_crates, &output)?;
-    } else if has_modules {
-        let rustc_main = dir.join("target/rust/src/main.rs");
-        let status = Command::new("rustc").arg(&rustc_main).arg("-o").arg(&output).status()?;
-
-        if !status.success() {
-            return Err("rustc compilation failed".into());
-        }
+    if manifest.uses_cargo {
+        compile_with_cargo(dir, &config.project.name, &entry.rust_crates, &output)?;
     } else {
-        let rust_path = dir.join(format!("target/rust/{stem}.rs"));
-        let status = Command::new("rustc").arg(&rust_path).arg("-o").arg(&output).status()?;
-
+        let status = Command::new("rustc").arg(path).arg("-o").arg(&output).status()?;
         if !status.success() {
             return Err("rustc compilation failed".into());
         }
     }
-
-    let mut manifest = cache::load_manifest(dir).unwrap_or_default();
-    let entry_key = config.build.entry.clone();
-    let entry_path = dir.join(&config.build.entry);
-
-    if is_intent {
-        manifest.intent.insert(entry_key, cache::hash_file(&entry_path)?);
-    } else {
-        manifest.files.insert(entry_key, cache::hash_file(&entry_path)?);
-    }
-
     manifest.output.rust = cache::hash_string(&rust);
     manifest.output.binary = cache::hash_file(&output)?;
     manifest.output.binary_path = output.to_string_lossy().into_owned();
     cache::save_manifest(dir, &manifest)?;
-
     eprintln!("  built: target/bin/{}", config.project.name);
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Multi-File Compilation
-// ---------------------------------------------------------------------------
-
-/// Compiles all non-entry `.synapse` modules in a directory.
-///
-/// Each module is compiled through the full cortex pipeline, its
-/// public API is extracted, and its emitted Rust is written to
-/// `target/rust/src/<name>.rs`.
-///
-/// Returns a [`ModuleMap`] for use by the entry file's type checker.
-///
-/// [`ModuleMap`]: cortex::module::ModuleMap
-fn compile_modules(
-    src_dir: &Path,
-    entry_stem: &str,
-    project_dir: &Path,
-) -> Result<ModuleMap, Box<dyn std::error::Error>> {
-    let all_modules = cortex::module::discover_modules(src_dir);
-
-    let non_entry: Vec<_> = all_modules.into_iter().filter(|(name, _)| name != entry_stem).collect();
-
-    if non_entry.is_empty() {
-        return Ok(HashMap::new());
+/// Materialize every generated source, including on an expansion cache hit.
+fn write_generated(dir: &Path, sources: &HashMap<String, String>) -> Result<(), std::io::Error> {
+    for (name, source) in sources {
+        fs::write(dir.join(format!("target/synapse/{name}.synapse")), source)?;
     }
-
-    tracing::info!(count = non_entry.len(), "compiling synapse modules");
-
-    let mut module_apis = ModuleMap::new();
-
-    for (name, path) in &non_entry {
-        tracing::info!(module = %name, path = %path.display(), "compiling module");
-        let source = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-
-        let tokens = cortex::lexer::lex(&source)?;
-        let ast = cortex::parser::parse(&tokens)?;
-        let typed = cortex::checker::check_with_modules(&ast, &module_apis)?;
-
-        let api = cortex::module::extract_api(name, &typed);
-        let rust = cortex::emitter::emit(&typed);
-
-        let module_rs = project_dir.join(format!("target/rust/src/{name}.rs"));
-        fs::write(&module_rs, &rust)?;
-        #[allow(clippy::print_stderr)]
-        {
-            eprintln!("  rust -> target/rust/src/{name}.rs");
-        }
-
-        module_apis.insert(name.clone(), api);
-    }
-
-    Ok(module_apis)
-}
-
-// ---------------------------------------------------------------------------
-// Capability Module Compilation
-// ---------------------------------------------------------------------------
-
-/// Compiles `Import` capabilities with `.synapse` paths, emits their Rust to
-/// `target/rust/src/<name>.rs`, and returns their APIs merged into
-/// the given [`ModuleMap`].
-///
-/// Each module is compiled through the full cortex pipeline. Its public
-/// API is extracted and its emitted Rust is written to the target
-/// directory so `rustc`/`cargo` can find it as `mod <name>;`.
-///
-/// [`ModuleMap`]: cortex::module::ModuleMap
-fn compile_capability_modules(
-    project_dir: &Path,
-    capabilities: &[intent::ast::CapabilityDef],
-    existing: &mut ModuleMap,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let synapse_caps: Vec<_> = capabilities
-        .iter()
-        .filter_map(|cap| {
-            if let CapabilityKind::Import { path: Some(path) } = &cap.kind {
-                if path.ends_with(".synapse") {
-                    return Some((cap.name.clone(), path.clone()));
-                }
-            }
-            None
-        })
-        .collect();
-
-    if synapse_caps.is_empty() {
-        return Ok(());
-    }
-
-    tracing::info!(
-        count = synapse_caps.len(),
-        "compiling existing synapse module capabilities"
-    );
-
-    for (name, rel_path) in &synapse_caps {
-        if existing.contains_key(name) {
-            tracing::debug!(module = %name, "module already compiled, skipping");
-            continue;
-        }
-
-        let full_path = project_dir.join(rel_path);
-        tracing::info!(module = %name, path = %full_path.display(), "compiling capability module");
-
-        let source = fs::read_to_string(&full_path)
-            .map_err(|e| format!("cannot read synapse module '{}': {e}", full_path.display()))?;
-
-        let tokens = cortex::lexer::lex(&source)?;
-        let ast = cortex::parser::parse(&tokens)?;
-        let typed = cortex::checker::check_with_modules(&ast, existing)?;
-
-        let api = cortex::module::extract_api(name, &typed);
-        let rust = cortex::emitter::emit(&typed);
-
-        let module_rs = project_dir.join(format!("target/rust/src/{name}.rs"));
-        fs::write(&module_rs, &rust)?;
-        #[allow(clippy::print_stderr)]
-        {
-            eprintln!("  rust -> target/rust/src/{name}.rs");
-        }
-
-        existing.insert(name.clone(), api);
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Generated Module Compilation
-// ---------------------------------------------------------------------------
-
-/// Compiles LLM-generated `.synapse` modules from `new module` capabilities.
-///
-/// Each module source is written to `target/synapse/<name>.synapse`,
-/// compiled through the full cortex pipeline, and its emitted Rust
-/// is written to `target/rust/src/<name>.rs`. The module's public
-/// API is added to the [`ModuleMap`].
-///
-/// [`ModuleMap`]: cortex::module::ModuleMap
-#[allow(clippy::print_stderr)]
-fn compile_generated_modules(
-    project_dir: &Path,
-    modules: &HashMap<String, String>,
-    existing: &mut ModuleMap,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if modules.is_empty() {
-        return Ok(());
-    }
-
-    tracing::info!(count = modules.len(), "compiling generated new-module capabilities");
-
-    for (name, source) in modules {
-        if existing.contains_key(name) {
-            tracing::debug!(module = %name, "generated module already compiled, skipping");
-            continue;
-        }
-
-        let synapse_path = project_dir.join(format!("target/synapse/{name}.synapse"));
-        fs::write(&synapse_path, source)?;
-        eprintln!("  synapse -> target/synapse/{name}.synapse");
-
-        tracing::info!(module = %name, "compiling generated module");
-
-        let tokens = cortex::lexer::lex(source)?;
-        let ast = cortex::parser::parse(&tokens)?;
-        let typed = cortex::checker::check_with_modules(&ast, existing)?;
-
-        let api = cortex::module::extract_api(name, &typed);
-        let rust = cortex::emitter::emit(&typed);
-
-        let module_rs = project_dir.join(format!("target/rust/src/{name}.rs"));
-        fs::write(&module_rs, &rust)?;
-        eprintln!("  rust -> target/rust/src/{name}.rs");
-
-        existing.insert(name.clone(), api);
-    }
-
     Ok(())
 }
 
@@ -491,128 +289,136 @@ pub fn extract_rust_crate_specs(capabilities: &[intent::ast::CapabilityDef]) -> 
 
 /// Type-checks the entry file without emitting Rust.
 ///
-/// Supports both `.synapse` and `.intent` entry files.
+/// Supports both `.synapse` and `.intent` entry files. Only imported
+/// siblings are checked, including transitive imports.
+///
+/// ```
+/// # use axon::{build::check_only,project::{scaffold,load_config}};
+/// # let tmp = tempfile::tempdir()?;
+/// let root = tmp.path().join("demo");
+/// scaffold(&root)?;
+/// let config = load_config(&root)?;
+/// std::fs::write(
+///     root.join("src/main.synapse"),
+///     "import math\nvalue n = math.answer",
+/// )?;
+/// assert!(check_only(&root, &config, false).is_err());
+/// std::fs::write(root.join("src/math.synapse"), "pub value answer = 42")?;
+/// std::fs::write(root.join("src/unused.synapse"), "invalid")?;
+/// check_only(&root, &config, false)?;
+/// assert!(!root.join("target").exists());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
 /// Returns an error if type-checking fails.
 #[allow(clippy::print_stderr)]
 pub fn check_only(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_entry(dir, config, use_llm)?;
-    cortex::compile_check(&resolved.synapse_source)?;
+    prepare(dir, config, use_llm)?;
     eprintln!("ok");
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Entry Resolution
-// ---------------------------------------------------------------------------
+/// Checked sources and their input digests travel together until compilation succeeds.
+struct Prepared {
+    /// Source text and application wrapper settings.
+    entry: ResolvedEntry,
+    /// Implementations reachable from this entry.
+    modules: Modules,
+    /// Checked entry ready for the Rust emitter.
+    typed: TypedProgram,
+    /// Input snapshot. Only a successful build may publish this record.
+    manifest: CacheManifest,
+}
 
-/// Resolves the entry source, expanding `.intent` files to `.synapse`.
-///
-/// For intent files, checks the expansion cache first. If the intent
-/// source hasn't changed, the cached `.synapse` is reused without
-/// calling the LLM or template expander.
-///
-/// When the intent file contains an `application` block, the
-/// [`Application`] metadata is converted to [`AppMeta`] and returned
-/// alongside the expanded source. Capability APIs are resolved and
-/// passed to the LLM prompt.
-///
-/// [`Application`]: intent::ast::Application
-/// [`AppMeta`]: cortex::emitter::AppMeta
-fn resolve_entry(
-    dir: &Path,
-    config: &ProjectConfig,
-    use_llm: bool,
-) -> Result<ResolvedEntry, Box<dyn std::error::Error>> {
-    let path = dir.join(&config.build.entry);
+/// Resolve dependencies and type-check once, identically for check and build.
+fn prepare(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<Prepared, Box<dyn std::error::Error>> {
+    let entry = &config.build.entry;
+    let path = dir.join(entry);
     let source = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-
-    if config.build.entry.ends_with(".intent") {
-        tracing::info!(entry = %config.build.entry, "expanding intent file");
-        let current_hash = cache::hash_string(&source);
-
-        let info = extract_app_meta_and_crates(&source)?;
-
-        if let Some(cached) = cache::load_cached_expansion(dir, &config.build.entry, &current_hash) {
-            tracing::info!("reusing cached intent expansion");
-            return Ok(ResolvedEntry {
-                synapse_source: cached,
-                app_meta: info.app_meta,
-                rust_crates: info.rust_crates,
-                capabilities: info.capabilities,
+    let mut manifest = CacheManifest::new(config, &source, use_llm);
+    let mut modules = Modules::default();
+    if !entry.ends_with(".intent") {
+        let program = cortex::parser::parse(&cortex::lexer::lex(&source)?)?;
+        modules.imports(dir, Path::new(entry), &program, &mut manifest)?;
+        let typed = cortex::checker::check_with_modules(&program, &modules.apis)?;
+        return Ok(Prepared {
+            entry: ResolvedEntry {
+                synapse_source: source,
+                app_meta: None,
+                rust_crates: vec![],
+                capabilities: vec![],
                 generated_modules: HashMap::new(),
-            });
+            },
+            modules,
+            typed,
+            manifest,
+        });
+    }
+
+    let program = parse_intent(&source, use_llm)?;
+    let application = program.applications.first();
+    let caps = application.map_or(&[][..], |app| app.capabilities.as_slice());
+    modules.capabilities(dir, caps, &mut manifest)?;
+    let rust_crates = extract_rust_crate_specs(caps);
+    manifest.uses_cargo = !rust_crates.is_empty();
+    let fingerprint = cache::hash_string(&toml::to_string(&manifest)?);
+    let stem = entry_stem(config);
+    let generated = caps.iter().filter(|cap| cap.kind == CapabilityKind::NewModule);
+    if generated
+        .clone()
+        .any(|cap| cap.name == stem || cap.name == "main" || modules.apis.contains_key(&cap.name))
+    {
+        return Err("generated module conflicts with an existing source".into());
+    }
+    let cached = cache::cached_application(dir, entry, &fingerprint).filter(|app| {
+        app.modules.len() == generated.clone().count()
+            && generated.clone().all(|cap| app.modules.contains_key(&cap.name))
+    });
+    let (expanded, typed) = if let Some(cached) = cached {
+        modules.generated(&cached.modules, caps)?;
+        let typed = cortex::compile_check_with_modules(&cached.main_synapse, &modules.apis)?;
+        if let Some(app) = application {
+            intent::llm::validate_application_output(app, &typed)?;
         }
-
-        let expanded = expand_intent_source_with_apis(dir, &source, use_llm)?;
-        cache::save_expansion(dir, &config.build.entry, &expanded.main_synapse)?;
-
-        let mut manifest = cache::load_manifest(dir).unwrap_or_default();
-        manifest.intent.insert(config.build.entry.clone(), current_hash);
-        cache::save_manifest(dir, &manifest)?;
-
-        Ok(ResolvedEntry {
-            synapse_source: expanded.main_synapse,
-            app_meta: info.app_meta,
-            rust_crates: info.rust_crates,
-            capabilities: info.capabilities,
-            generated_modules: expanded.modules,
-        })
+        (cached, typed)
     } else {
-        Ok(ResolvedEntry {
-            synapse_source: source,
-            app_meta: None,
-            rust_crates: vec![],
-            capabilities: vec![],
-            generated_modules: HashMap::new(),
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// AppMeta Conversion
-// ---------------------------------------------------------------------------
-
-/// Extracted metadata from an intent source's application block.
-struct ExtractedAppInfo {
-    /// Application metadata (args, flags, env vars).
-    app_meta: Option<AppMeta>,
-    /// Rust crate dependency specs.
-    rust_crates: Vec<CrateSpec>,
-    /// Declared capability definitions.
-    capabilities: Vec<intent::ast::CapabilityDef>,
-}
-
-/// Extracts [`AppMeta`], [`CrateSpec`] entries, and capability definitions
-/// from an intent source.
-///
-/// Lexes and parses the intent source, then converts the first
-/// application's args, environment definitions, and capability
-/// declarations into their cortex emitter counterparts.
-///
-/// [`AppMeta`]: cortex::emitter::AppMeta
-/// [`CrateSpec`]: cortex::emitter::CrateSpec
-fn extract_app_meta_and_crates(source: &str) -> Result<ExtractedAppInfo, Box<dyn std::error::Error>> {
-    let tokens = intent::lexer::lex(source)?;
-    let program = intent::parser::parse(&tokens)?;
-    match program.applications.first() {
-        Some(app) => {
-            tracing::info!(name = %app.name, "found application block");
-            let rust_crates = extract_rust_crate_specs(&app.capabilities);
-            Ok(ExtractedAppInfo {
-                app_meta: Some(to_app_meta(app)),
-                rust_crates,
-                capabilities: app.capabilities.clone(),
-            })
+        let (expanded, typed) = intent::expander::expand_checked(&program, use_llm, &modules.apis)?;
+        modules.generated(&expanded.modules, caps)?;
+        cache::store_application(dir, entry, &fingerprint, &expanded)?;
+        (expanded, typed)
+    };
+    let app_meta = application.map(to_app_meta);
+    Ok(Prepared {
+        entry: ResolvedEntry {
+            synapse_source: expanded.main_synapse,
+            app_meta,
+            rust_crates,
+            capabilities: program
+                .applications
+                .into_iter()
+                .next()
+                .map_or_else(Vec::new, |app| app.capabilities),
+            generated_modules: expanded.modules,
         },
-        None => Ok(ExtractedAppInfo {
-            app_meta: None,
-            rust_crates: vec![],
-            capabilities: vec![],
-        }),
+        modules,
+        typed,
+        manifest,
+    })
+}
+
+/// Reject unsupported template-only applications before resolving files or loading caches.
+fn parse_intent(source: &str, use_llm: bool) -> Result<intent::ast::IntentProgram, Box<dyn std::error::Error>> {
+    let program = intent::parser::parse(&intent::lexer::lex(source)?)?;
+    intent::validator::validate_for_expansion(&program)?;
+    if !use_llm && !program.applications.is_empty() {
+        return Err(intent::error::IntentError::LlmUnavailable {
+            message: "application expansion requires LLM (remove --no-llm)".to_owned(),
+        }
+        .into());
     }
+    Ok(program)
 }
 
 /// Converts an intent [`Application`] to a cortex [`AppMeta`].
@@ -702,57 +508,45 @@ pub fn to_app_meta(app: &Application) -> AppMeta {
 ///
 /// Returns an error if lexing, parsing, or expansion fails.
 pub fn expand_intent_source(source: &str, use_llm: bool) -> Result<String, Box<dyn std::error::Error>> {
-    let tokens = intent::lexer::lex(source)?;
-    let program = intent::parser::parse(&tokens)?;
-    let synapse = if use_llm {
-        intent::expander::expand_with_llm(&program)?
-    } else {
-        intent::expander::expand(&program)?
-    };
-    Ok(synapse)
+    expand_at(Path::new("."), source, use_llm)
 }
 
-/// Expands an intent source string with resolved capability APIs.
-///
-/// Parses the intent, resolves capability APIs for any application
-/// block, and passes them to the expander so the LLM prompt
-/// includes exact function signatures.
-///
-/// Returns an [`ExpandedApplication`] containing the main `.synapse`
-/// source and any generated module sources.
+/// Expand an intent file with project-relative imports, or file-relative
+/// imports when run outside a project.
 ///
 /// # Errors
 ///
-/// Returns an error if lexing, parsing, API resolution, or
-/// expansion fails.
+/// Returns an error for unreadable inputs, unresolved imports or invalid intent.
 ///
-/// [`ExpandedApplication`]: intent::llm::ExpandedApplication
-fn expand_intent_source_with_apis(
-    dir: &Path,
-    source: &str,
-    use_llm: bool,
-) -> Result<intent::llm::ExpandedApplication, Box<dyn std::error::Error>> {
-    let tokens = intent::lexer::lex(source)?;
-    let program = intent::parser::parse(&tokens)?;
-
-    if let Some(app) = program.applications.first() {
-        if !app.capabilities.is_empty() {
-            let apis = capabilities::resolve_capability_apis(dir, &app.capabilities)?;
-            tracing::info!(count = apis.len(), "resolved capability APIs for application prompt");
-            let expanded = intent::expander::expand_with_llm_and_apis_full(&program, &apis)?;
-            return Ok(expanded);
-        }
-    }
-
-    let synapse = if use_llm {
-        intent::expander::expand_with_llm(&program)?
+/// ```
+/// # use axon::build::expand_intent_file;
+/// # let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("main.intent");
+/// std::fs::write(&path, "module math:\n  capability main:\n    input: Int n\n    output: Int\n    intent: factorial of n")?;
+/// assert!(expand_intent_file(&path, false)?.contains("function main"));
+/// std::fs::write(&path, "application demo:\n  intent: hello")?;
+/// assert!(expand_intent_file(&path, false).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn expand_intent_file(path: &Path, use_llm: bool) -> Result<String, Box<dyn std::error::Error>> {
+    let dir = if Path::new("synapse.toml").is_file() {
+        Path::new(".")
     } else {
-        intent::expander::expand(&program)?
+        path.parent().unwrap_or(Path::new("."))
     };
-    Ok(intent::llm::ExpandedApplication {
-        main_synapse: synapse,
-        modules: HashMap::new(),
-    })
+    expand_at(dir, &fs::read_to_string(path)?, use_llm)
+}
+
+/// Resolve application imports without publishing any build artifacts.
+fn expand_at(dir: &Path, source: &str, use_llm: bool) -> Result<String, Box<dyn std::error::Error>> {
+    let program = parse_intent(source, use_llm)?;
+    let mut modules = Modules::default();
+    if let Some(app) = program.applications.first() {
+        modules.capabilities(dir, &app.capabilities, &mut CacheManifest::default())?;
+    }
+    Ok(intent::expander::expand_checked(&program, use_llm, &modules.apis)?
+        .0
+        .main_synapse)
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +662,68 @@ mod tests {
     }
 
     #[test]
+    fn cold_checks_and_cached_text_both_require_valid_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("demo");
+        crate::project::scaffold(&root).unwrap();
+        let mut config = crate::project::load_config(&root).unwrap();
+        config.build.entry = "src/main.intent".to_owned();
+        let path = root.join(&config.build.entry);
+        let valid = "module math:\n  capability main:\n    input: Int n\n    output: Int\n    intent: factorial";
+        fs::write(&path, format!("{valid}\n  pipeline invalid:\n    main(x, y)")).unwrap();
+        assert!(prepare(&root, &config, false).is_err());
+        fs::write(path, valid).unwrap();
+        let result = prepare(&root, &config, false).unwrap();
+        assert_eq!(
+            result.typed,
+            cortex::compile_check(&result.entry.synapse_source).unwrap()
+        );
+        let digest = cache::hash_string(&toml::to_string(&result.manifest).unwrap());
+        let invalid = intent::llm::ExpandedApplication {
+            main_synapse: "value x = undefined".to_owned(),
+            modules: HashMap::new(),
+        };
+        cache::store_application(&root, &config.build.entry, &digest, &invalid).unwrap();
+        assert!(prepare(&root, &config, false).is_err());
+        assert!(cache::load_manifest(&root).is_none());
+    }
+
+    #[test]
+    fn imported_files_define_the_snapshot_and_cycles_are_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("demo");
+        crate::project::scaffold(&root).unwrap();
+        let config = crate::project::load_config(&root).unwrap();
+        fs::write(root.join("src/main.synapse"), "import a\nvalue n = a.value1").unwrap();
+        fs::write(root.join("src/a.synapse"), "import b\npub value value1 = b.answer").unwrap();
+        fs::write(root.join("src/b.synapse"), "pub value answer = 42").unwrap();
+        fs::write(root.join("src/archive.synapse"), "invalid").unwrap();
+        let result = prepare(&root, &config, false).unwrap();
+        assert_eq!(result.manifest.files.len(), 3);
+        assert_eq!(result.modules.apis.len(), 2);
+        fs::write(root.join("src/b.synapse"), "import a\npub value answer = 42").unwrap();
+        assert!(
+            prepare(&root, &config, false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("a -> b -> a")
+        );
+    }
+
+    fn emit_modules(dir: &Path, graph: &Modules) {
+        graph
+            .emit(
+                dir,
+                &mut TypedProgram {
+                    declarations: vec![],
+                    imports: vec![],
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn compile_capability_modules_emits_rust_and_api() {
         let dir = tempfile::tempdir().unwrap();
         let target_src = dir.path().join("target/rust/src");
@@ -888,11 +744,14 @@ mod tests {
             },
         }];
 
-        let mut module_apis = HashMap::new();
-        compile_capability_modules(dir.path(), &caps, &mut module_apis).unwrap();
+        let mut graph = Modules::default();
+        graph
+            .capabilities(dir.path(), &caps, &mut CacheManifest::default())
+            .unwrap();
+        emit_modules(dir.path(), &graph);
 
-        assert_eq!(module_apis.len(), 1, "one module API extracted");
-        let api = &module_apis["math"];
+        assert_eq!(graph.apis.len(), 1, "one module API extracted");
+        let api = &graph.apis["math"];
         assert_eq!(api.functions.len(), 1, "one pub function");
         assert_eq!(api.functions[0].name, "factorial");
         assert_eq!(api.functions[0].params.len(), 1, "factorial takes one param");
@@ -928,11 +787,14 @@ mod tests {
             },
         ];
 
-        let mut module_apis = HashMap::new();
-        compile_capability_modules(dir.path(), &caps, &mut module_apis).unwrap();
+        let mut graph = Modules::default();
+        graph
+            .capabilities(dir.path(), &caps, &mut CacheManifest::default())
+            .unwrap();
+        emit_modules(dir.path(), &graph);
         assert!(
-            module_apis.is_empty(),
-            "no modules compiled for non-synapse capabilities"
+            graph.apis.contains_key("builtins") && !target_src.join("builtins.rs").exists(),
+            "builtins need an API but no source file"
         );
     }
 
@@ -956,8 +818,8 @@ mod tests {
             },
         }];
 
-        let mut module_apis = HashMap::new();
-        module_apis.insert(
+        let mut graph = Modules::default();
+        graph.apis.insert(
             "math".to_owned(),
             cortex::module::ModuleApi {
                 values: vec![],
@@ -966,9 +828,12 @@ mod tests {
             },
         );
 
-        compile_capability_modules(dir.path(), &caps, &mut module_apis).unwrap();
+        graph
+            .capabilities(dir.path(), &caps, &mut CacheManifest::default())
+            .unwrap();
+        emit_modules(dir.path(), &graph);
         assert!(
-            module_apis["math"].functions.is_empty(),
+            graph.apis["math"].functions.is_empty(),
             "pre-existing API was not overwritten"
         );
     }
@@ -1005,12 +870,15 @@ mod tests {
             },
         ];
 
-        let mut module_apis = HashMap::new();
-        compile_capability_modules(dir.path(), &caps, &mut module_apis).unwrap();
+        let mut graph = Modules::default();
+        graph
+            .capabilities(dir.path(), &caps, &mut CacheManifest::default())
+            .unwrap();
+        emit_modules(dir.path(), &graph);
 
-        assert_eq!(module_apis.len(), 2, "both modules compiled");
-        assert_eq!(module_apis["math"].functions[0].name, "add");
-        assert_eq!(module_apis["utils"].functions[0].name, "negate");
+        assert_eq!(graph.apis.len(), 2, "both modules compiled");
+        assert_eq!(graph.apis["math"].functions[0].name, "add");
+        assert_eq!(graph.apis["utils"].functions[0].name, "negate");
 
         assert!(dir.path().join("target/rust/src/math.rs").exists(), "math.rs emitted");
         assert!(dir.path().join("target/rust/src/utils.rs").exists(), "utils.rs emitted");
@@ -1030,11 +898,13 @@ mod tests {
             "pub function factorial(Int n) -> Int\n  returns match n\n    when 0 -> 1\n    otherwise -> n * factorial(n - 1)\n".to_owned(),
         );
 
-        let mut module_apis = HashMap::new();
-        compile_generated_modules(dir.path(), &modules, &mut module_apis).unwrap();
+        let mut graph = Modules::default();
+        graph.generated(&modules, &[]).unwrap();
+        write_generated(dir.path(), &modules).unwrap();
+        emit_modules(dir.path(), &graph);
 
-        assert_eq!(module_apis.len(), 1, "one module API extracted");
-        let api = &module_apis["calculator"];
+        assert_eq!(graph.apis.len(), 1, "one module API extracted");
+        let api = &graph.apis["calculator"];
         assert_eq!(api.functions.len(), 1, "one pub function");
         assert_eq!(api.functions[0].name, "factorial");
 
@@ -1052,9 +922,11 @@ mod tests {
     fn compile_generated_modules_empty_is_noop() {
         let dir = tempfile::tempdir().unwrap();
         let modules: HashMap<String, String> = HashMap::new();
-        let mut module_apis = HashMap::new();
-        compile_generated_modules(dir.path(), &modules, &mut module_apis).unwrap();
-        assert!(module_apis.is_empty(), "no modules compiled from empty map");
+        let mut graph = Modules::default();
+        graph.generated(&modules, &[]).unwrap();
+        write_generated(dir.path(), &modules).unwrap();
+        emit_modules(dir.path(), &graph);
+        assert!(graph.apis.is_empty(), "no modules compiled from empty map");
     }
 
     #[test]
@@ -1071,8 +943,8 @@ mod tests {
             "pub function add(Int a, Int b) -> Int\n  returns a + b\n".to_owned(),
         );
 
-        let mut module_apis = HashMap::new();
-        module_apis.insert(
+        let mut graph = Modules::default();
+        graph.apis.insert(
             "calc".to_owned(),
             cortex::module::ModuleApi {
                 values: vec![],
@@ -1081,9 +953,11 @@ mod tests {
             },
         );
 
-        compile_generated_modules(dir.path(), &modules, &mut module_apis).unwrap();
+        graph.generated(&modules, &[]).unwrap();
+        write_generated(dir.path(), &modules).unwrap();
+        emit_modules(dir.path(), &graph);
         assert!(
-            module_apis["calc"].functions.is_empty(),
+            graph.apis["calc"].functions.is_empty(),
             "pre-existing API was not overwritten"
         );
     }
@@ -1106,10 +980,12 @@ mod tests {
             "pub function negate(Int x) -> Int\n  returns 0 - x\n".to_owned(),
         );
 
-        let mut module_apis = HashMap::new();
-        compile_generated_modules(dir.path(), &modules, &mut module_apis).unwrap();
+        let mut graph = Modules::default();
+        graph.generated(&modules, &[]).unwrap();
+        write_generated(dir.path(), &modules).unwrap();
+        emit_modules(dir.path(), &graph);
 
-        assert_eq!(module_apis.len(), 2, "both modules compiled");
+        assert_eq!(graph.apis.len(), 2, "both modules compiled");
         assert!(dir.path().join("target/rust/src/math.rs").exists(), "math.rs emitted");
         assert!(dir.path().join("target/rust/src/utils.rs").exists(), "utils.rs emitted");
     }
