@@ -43,7 +43,20 @@ pub struct CrateSpec {
 ///
 /// Produces a complete `Cargo.toml` with `[package]` and
 /// `[dependencies]` sections. Each [`CrateSpec`] maps to a
-/// dependency entry using the appropriate TOML format.
+/// dependency entry using the appropriate TOML format. Registry dependencies
+/// with no specified version accept any version.
+///
+/// ```
+/// # use cortex::emitter::{generate_cargo_toml, CrateSpec};
+/// let dep = CrateSpec {
+///     name: "helper".into(),
+///     version: None,
+///     path: None,
+///     git: None,
+/// };
+/// let manifest = generate_cargo_toml("demo", &[dep]);
+/// assert!(manifest.contains("helper = \"*\""));
+/// ```
 ///
 /// ```
 /// # use cortex::emitter::{generate_cargo_toml, CrateSpec};
@@ -64,9 +77,9 @@ pub struct CrateSpec {
 pub fn generate_cargo_toml(project_name: &str, rust_crates: &[CrateSpec]) -> String {
     let mut out = String::new();
     out.push_str("[package]\n");
-    out.push_str(&format!("name = \"{project_name}\"\n"));
+    out.push_str(&format!("name = {project_name:?}\n"));
     out.push_str("version = \"0.1.0\"\n");
-    out.push_str("edition = \"2024\"\n");
+    out.push_str("edition = \"2024\"\n\n[workspace]\n");
 
     if !rust_crates.is_empty() {
         out.push_str("\n[dependencies]\n");
@@ -80,24 +93,20 @@ pub fn generate_cargo_toml(project_name: &str, rust_crates: &[CrateSpec]) -> Str
 
 /// Formats a single dependency entry for `Cargo.toml`.
 fn format_dep_entry(spec: &CrateSpec) -> String {
-    let has_version = spec.version.is_some();
-    let has_path = spec.path.is_some();
-    let has_git = spec.git.is_some();
-    let field_count = usize::from(has_version) + usize::from(has_path) + usize::from(has_git);
-
-    if field_count == 1 && has_version {
-        return format!("{} = \"{}\"\n", spec.name, spec.version.as_ref().unwrap());
+    if spec.path.is_none() && spec.git.is_none() {
+        let version = spec.version.as_deref().unwrap_or("*");
+        return format!("{} = {version:?}\n", spec.name);
     }
 
     let mut parts = Vec::new();
     if let Some(v) = &spec.version {
-        parts.push(format!("version = \"{v}\""));
+        parts.push(format!("version = {v:?}"));
     }
     if let Some(p) = &spec.path {
-        parts.push(format!("path = \"{p}\""));
+        parts.push(format!("path = {p:?}"));
     }
     if let Some(g) = &spec.git {
-        parts.push(format!("git = \"{g}\""));
+        parts.push(format!("git = {g:?}"));
     }
 
     format!("{} = {{ {} }}\n", spec.name, parts.join(", "))
@@ -1733,6 +1742,22 @@ mod tests {
             !rust.contains("mod serde_json;"),
             "rust crate import must not emit mod:\n{rust}"
         );
+    }
+
+    #[test]
+    fn cargo_toml_uses_a_registry_wildcard_only_without_another_source() {
+        let dep = CrateSpec {
+            name: "helper".into(),
+            version: None,
+            path: None,
+            git: None,
+        };
+        assert_eq!(format_dep_entry(&dep), "helper = \"*\"\n");
+        let local = CrateSpec {
+            path: Some("a\\b".into()),
+            ..dep
+        };
+        assert_eq!(format_dep_entry(&local), "helper = { path = \"a\\\\b\" }\n");
     }
 
     #[test]

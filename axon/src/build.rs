@@ -3,6 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use cortex::{
@@ -93,13 +94,31 @@ fn create_target_dirs(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// When `force` is true, the cache is cleared before building.
 /// Otherwise, the build is skipped if all hashes match and the
-/// binary exists.
+/// binary still matches the last successful build. Cargo projects
+/// always involve Cargo so local dependency changes take effect.
+///
+/// ```
+/// # use axon::{build::{build, binary_path}, project::{scaffold,load_config}};
+/// # let dir = tempfile::tempdir()?;
+/// let root = dir.path().join("demo");
+/// scaffold(&root)?;
+/// let mut config = load_config(&root)?;
+/// build(&root, &config, false, false)?;
+/// assert!(binary_path(&root, "demo").is_file());
+/// config.project.name = "invalid/name".into();
+/// assert!(build(&root, &config, false, false).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
 /// Returns an error if any compilation step fails.
 #[allow(clippy::print_stderr)]
 pub fn build(dir: &Path, config: &ProjectConfig, use_llm: bool, force: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let name = &config.project.name;
+    if Path::new(name).file_name().is_none_or(|file| file != name.as_str()) {
+        return Err("project name must be a single filename".into());
+    }
     if force {
         cache::clear_cache(dir)?;
     } else if cache::matches_build(dir, config, Some(use_llm)) {
@@ -136,16 +155,17 @@ pub fn build(dir: &Path, config: &ProjectConfig, use_llm: bool, force: bool) -> 
     eprintln!("  rust -> {}", path.display());
 
     let output = binary_path(dir, &config.project.name);
+    let pending = PendingBinary::new(dir)?;
     if manifest.uses_cargo {
-        compile_with_cargo(dir, &config.project.name, &entry.rust_crates, &output)?;
+        compile_with_cargo(dir, &config.project.name, entry.rust_crates, &pending)?;
     } else {
-        let status = Command::new("rustc").arg(path).arg("-o").arg(&output).status()?;
+        let status = Command::new("rustc").arg(path).arg("-o").arg(&pending.0).status()?;
         if !status.success() {
             return Err("rustc compilation failed".into());
         }
     }
     manifest.output.rust = cache::hash_string(&rust);
-    manifest.output.binary = cache::hash_file(&output)?;
+    manifest.output.binary = pending.publish(&output)?;
     manifest.output.binary_path = output.to_string_lossy().into_owned();
     cache::save_manifest(dir, &manifest)?;
     eprintln!("  built: target/bin/{}", config.project.name);
@@ -164,72 +184,85 @@ fn write_generated(dir: &Path, sources: &HashMap<String, String>) -> Result<(), 
 // Cargo Build Pipeline
 // ---------------------------------------------------------------------------
 
-/// Compiles the project using `cargo build` when Rust crate dependencies
-/// are present.
-///
-/// Generates a `Cargo.toml` in `target/rust/`, fetches remote
-/// dependencies, runs `cargo build --release`, and copies the resulting
-/// binary to the output path.
-#[allow(clippy::print_stderr)]
-fn compile_with_cargo(
-    dir: &Path,
-    project_name: &str,
-    rust_crates: &[CrateSpec],
-    output: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let cargo_dir = dir.join("target/rust");
+/// A compiler must produce a new, nonempty file before replacing an executable.
+struct PendingBinary(PathBuf);
 
-    let cargo_toml = cortex::emitter::generate_cargo_toml(project_name, rust_crates);
-    let cargo_toml_path = cargo_dir.join("Cargo.toml");
-    fs::write(&cargo_toml_path, &cargo_toml)?;
-    eprintln!("  cargo -> target/rust/Cargo.toml");
-
-    fetch_remote_crates(&cargo_dir, rust_crates)?;
-
-    tracing::info!("running cargo build --release");
-    let status = Command::new("cargo")
-        .arg("build")
-        .arg("--release")
-        .current_dir(&cargo_dir)
-        .status()?;
-
-    if !status.success() {
-        return Err("cargo build failed".into());
+impl PendingBinary {
+    /// Reserve a unique output in the destination directory for an atomic rename.
+    fn new(dir: &Path) -> std::io::Result<Self> {
+        /// Distinguishes multiple builds in the same process.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("target/bin/.axon-{}-{id}", std::process::id()));
+        fs::File::create_new(&path)?;
+        Ok(Self(path))
     }
 
-    let cargo_bin = cargo_dir.join("target/release").join(project_name);
-    if cargo_bin.exists() {
-        fs::copy(&cargo_bin, output)?;
-        tracing::info!(
-            from = %cargo_bin.display(),
-            to = %output.display(),
-            "copied cargo binary"
-        );
+    /// Verify the compiler produced an artifact before updating the successful build record.
+    fn publish(self, destination: &Path) -> Result<String, Box<dyn std::error::Error>> {
+        if self.0.metadata()?.len() == 0 {
+            return Err("compiler produced no executable".into());
+        }
+        let hash = cache::hash_file(&self.0)?;
+        fs::rename(&self.0, destination)?;
+        Ok(hash)
     }
+}
 
+impl Drop for PendingBinary {
+    fn drop(&mut self) {
+        drop(fs::remove_file(&self.0));
+    }
+}
+
+/// Resolve local dependencies from the project, independent of the generated manifest location.
+fn resolve_crate_paths(dir: &Path, specs: &mut [CrateSpec]) -> Result<(), Box<dyn std::error::Error>> {
+    for spec in specs {
+        if let Some(path) = &mut spec.path {
+            if spec.git.is_some() {
+                return Err(format!("crate '{}' specifies both path and git", spec.name).into());
+            }
+            let absolute = dir
+                .join(&*path)
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve crate '{}': {error}", spec.name))?;
+            *path = absolute
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "crate path must be UTF-8")?;
+        }
+    }
     Ok(())
 }
 
-/// Runs `cargo fetch` in the given directory to download remote crate
-/// dependencies.
-///
-/// Skips the fetch if all crate specs are local path dependencies
-/// (no version or git fields).
-fn fetch_remote_crates(cargo_dir: &Path, rust_crates: &[CrateSpec]) -> Result<(), Box<dyn std::error::Error>> {
-    let has_remote = rust_crates.iter().any(|s| s.version.is_some() || s.git.is_some());
+/// Cargo builds the dependencies and passes the link destination only to the
+/// selected binary. Its target directory and build triple can vary independently.
+fn compile_with_cargo(
+    dir: &Path,
+    project_name: &str,
+    mut rust_crates: Vec<CrateSpec>,
+    pending: &PendingBinary,
+) -> Result<(), Box<dyn std::error::Error>> {
+    resolve_crate_paths(dir, &mut rust_crates)?;
+    let cargo_dir = dir.join("target/rust");
+    let manifest = cortex::emitter::generate_cargo_toml(project_name, &rust_crates);
+    fs::write(cargo_dir.join("Cargo.toml"), manifest)?;
 
-    if !has_remote {
-        tracing::debug!("no remote crates to fetch");
-        return Ok(());
-    }
-
-    tracing::info!("running cargo fetch for remote dependencies");
-    let status = Command::new("cargo").arg("fetch").current_dir(cargo_dir).status()?;
-
+    // Cargo runs rustc in the package root. A relative path also keeps
+    // project directory commas out of rustc's comma-delimited --emit syntax.
+    let filename = pending
+        .0
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid output path")?;
+    let status = Command::new("cargo")
+        .args(["rustc", "--release", "--bin", project_name, "--", "--emit"])
+        .arg(format!("link=../bin/{filename}"))
+        .current_dir(&cargo_dir)
+        .status()?;
     if !status.success() {
-        return Err("cargo fetch failed".into());
+        return Err("cargo build failed".into());
     }
-
     Ok(())
 }
 
@@ -558,6 +591,41 @@ mod tests {
     use intent::ast::{CapabilityDef, CapabilityKind, RustCrateSpec};
 
     use super::*;
+
+    #[test]
+    fn publication_requires_new_compiler_output() {
+        let root = tempfile::tempdir().unwrap();
+        create_target_dirs(root.path()).unwrap();
+        let output = binary_path(root.path(), "demo");
+        fs::write(&output, "old").unwrap();
+        let pending = PendingBinary::new(root.path()).unwrap();
+        let path = pending.0.clone();
+        assert!(pending.publish(&output).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "old");
+        let next = PendingBinary::new(root.path()).unwrap();
+        fs::write(&next.0, "new").unwrap();
+        assert_eq!(next.publish(&output).unwrap(), cache::hash_string("new"));
+        assert_eq!(fs::read_to_string(&output).unwrap(), "new");
+    }
+
+    #[test]
+    fn crate_paths_are_project_relative_and_have_a_single_source() {
+        let root = tempfile::tempdir().unwrap();
+        let mut specs = [CrateSpec {
+            name: "demo".into(),
+            version: None,
+            path: Some("dep".into()),
+            git: None,
+        }];
+        assert!(resolve_crate_paths(root.path(), &mut specs).is_err());
+        let dep = root.path().join("dep");
+        fs::create_dir(&dep).unwrap();
+        resolve_crate_paths(root.path(), &mut specs).unwrap();
+        assert_eq!(specs[0].path.as_deref(), dep.canonicalize().unwrap().to_str());
+        specs[0].git = Some("example".into());
+        assert!(resolve_crate_paths(root.path(), &mut specs).is_err());
+    }
 
     #[test]
     fn extract_rust_crate_specs_filters_correctly() {

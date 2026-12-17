@@ -59,7 +59,7 @@ Every dependency an application uses must be declared.
 | ----------- | ------- |
 | `import` | Resolved by name: builtins, `.synapse` or `.rs` in `src/` |
 | `import <path>` | Explicit path to `.synapse` or `.rs` file |
-| `import rust crate [version] [path <p>] [git <url>]` | Cargo dependency |
+| `import rust crate [version] [path <p>] [git <url>]` | Cargo dependency. Relative paths start at the project root. With no version, path or Git source, Cargo accepts any registry version. |
 | `new module` | LLM generates a new `.synapse` module |
 
 Quote Git URLs, for example `git "https://example.org/math.git"`.
