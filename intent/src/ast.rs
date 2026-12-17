@@ -101,7 +101,7 @@ pub enum CapabilityKind {
     },
     /// LLM generates a new `.synapse` module.
     NewModule,
-    /// LLM generates a multi-module `.synapse` crate.
+    /// Reserved syntax for crate generation. Validation rejects this unsupported request.
     NewCrate,
 }
 

@@ -41,6 +41,10 @@ application wordcount:
 | Typed flag | `flag: --port Int default 8080` | Required if no default |
 | Positional | `positional: file String` | Required, ordered |
 
+Integer defaults for flags and environment variables accept
+signed 64-bit values such as `default -1`. Quoted values
+must close on the same line.
+
 ### Capabilities
 
 Every dependency an application uses must be declared.
@@ -51,7 +55,10 @@ Every dependency an application uses must be declared.
 | `import <path>` | Explicit path to `.synapse` or `.rs` file |
 | `import rust crate [version] [path <p>] [git <url>]` | Cargo dependency |
 | `new module` | LLM generates a new `.synapse` module |
-| `new crate` | LLM generates a multi-module crate |
+
+Quote Git URLs, for example `git "https://example.org/math.git"`.
+The `new crate` syntax is reserved. Validation rejects it before
+generation. Use `new module` or import an existing crate instead.
 
 ### Structured Intent
 
@@ -66,7 +73,11 @@ intent:
     - uses http to fetch data from wttr.in
 ```
 
-Validation rules:
+The action following `uses <name> to` is free text, preserving
+quotes, punctuation, Unicode and interior spaces. A dedent must
+return to a previous indentation level.
+
+Validation runs before dependency resolution or generation.
 1. Description must be non-empty.
 2. At least one property required.
 3. Every `uses <name>` must reference a declared
@@ -184,7 +195,8 @@ pipeline process:
   step_one(x) -> step_two(result) -> step_three(final)
 ```
 
-Each step's output feeds as input to the next. Expands
+Each arrow must be followed by a step. Each result feeds
+the next step. The pipeline expands
 to a Synapse function with `value` bindings.
 
 ## Expansion

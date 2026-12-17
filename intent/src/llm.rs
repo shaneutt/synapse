@@ -5,7 +5,7 @@ use cortex::module::ModuleApi;
 use crate::{
     ast::{Application, Capability, Property},
     error::IntentError,
-    guardrails, prompt,
+    guardrails, prompt, validator,
 };
 
 // ---------------------------------------------------------------------------
@@ -195,6 +195,7 @@ fn try_expand(cap: &Capability) -> Result<String, IntentError> {
 /// [`Application`]: crate::ast::Application
 /// [`IntentError`]: crate::error::IntentError
 pub fn expand_application(app: &Application, apis: &HashMap<String, ModuleApi>) -> Result<String, IntentError> {
+    validator::validate_application(app)?;
     match try_expand_application(app, apis) {
         Ok(code) => Ok(code),
         Err(IntentError::LlmOutputInvalid { name, message }) => {

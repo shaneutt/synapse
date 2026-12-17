@@ -102,7 +102,7 @@ pub enum TokenKind {
     GreaterThan,
     /// A named identifier.
     Identifier(String),
-    /// Free-form text (the intent phrase after `intent:`).
+    /// A free-form intent phrase, description or property action.
     FreeText(String),
     /// Increase in indentation level.
     Indent,

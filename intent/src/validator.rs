@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use crate::{ast::IntentProgram, error::IntentError};
+use crate::{
+    ast::{Application, CapabilityKind, IntentProgram},
+    error::IntentError,
+};
 
 /// Validates an [`IntentProgram`] for structural correctness.
 ///
@@ -40,9 +43,50 @@ pub fn validate(program: &IntentProgram) -> Vec<IntentError> {
     check_pipeline_references(program, &mut errors);
     check_type_references(program, &mut errors);
     check_missing_intents(program, &mut errors);
-    check_application_capabilities(program, &mut errors);
+    for app in &program.applications {
+        check_application_capabilities(app, &mut errors);
+    }
 
     errors
+}
+
+/// Checks an entire program before cache reuse, dependency lookup or expansion.
+/// Unused capabilities remain warnings, available through [`validate`].
+///
+/// # Errors
+///
+/// Returns the first structural error, including unsupported `new crate` declarations.
+///
+/// ```
+/// # use intent::{lexer::lex, parser::parse, validator::validate_for_expansion};
+/// let valid = parse(&lex("application a:\n  intent: say hello").unwrap()).unwrap();
+/// validate_for_expansion(&valid).unwrap();
+/// let source = "application a:\n  intent:\n    description: test\n    properties:\n      - uses missing to print";
+/// let invalid = parse(&lex(source).unwrap()).unwrap();
+/// assert!(validate_for_expansion(&invalid).is_err());
+/// let unsupported = source.replace("  intent:", "  capabilities:\n    missing: new crate\n  intent:");
+/// assert!(validate_for_expansion(&parse(&lex(&unsupported).unwrap()).unwrap()).is_err());
+/// ```
+pub fn validate_for_expansion(program: &IntentProgram) -> Result<(), IntentError> {
+    require_valid(validate(program))
+}
+
+/// Applies application validation to direct calls to the model client.
+pub(crate) fn validate_application(app: &Application) -> Result<(), IntentError> {
+    let mut errors = Vec::new();
+    check_application_capabilities(app, &mut errors);
+    require_valid(errors)
+}
+
+/// Keeps non-fatal diagnostics available to callers of [`validate`].
+fn require_valid(diagnostics: Vec<IntentError>) -> Result<(), IntentError> {
+    match diagnostics
+        .into_iter()
+        .find(|e| !matches!(e, IntentError::UnusedCapability { .. }))
+    {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -169,48 +213,37 @@ fn check_missing_intents(program: &IntentProgram, errors: &mut Vec<IntentError>)
 }
 
 /// Validates application capability declarations and structured intent.
-fn check_application_capabilities(program: &IntentProgram, errors: &mut Vec<IntentError>) {
-    for app in &program.applications {
-        let mut cap_names = HashSet::new();
-        for cap in &app.capabilities {
-            if !cap_names.insert(&cap.name) {
-                tracing::warn!(name = %cap.name, "duplicate capability name in application");
-                errors.push(IntentError::DuplicateCapability { name: cap.name.clone() });
-            }
+fn check_application_capabilities(app: &Application, errors: &mut Vec<IntentError>) {
+    let mut cap_names = HashSet::new();
+    for cap in &app.capabilities {
+        if cap.kind == CapabilityKind::NewCrate {
+            errors.push(IntentError::UnsupportedNewCrate { name: cap.name.clone() });
         }
+        if !cap_names.insert(&cap.name) {
+            errors.push(IntentError::DuplicateCapability { name: cap.name.clone() });
+        }
+    }
 
-        if !app.capabilities.is_empty() {
-            if app.intent.description.trim().is_empty() {
-                tracing::warn!(app = %app.name, "empty description in structured intent");
-                errors.push(IntentError::EmptyDescription);
-            }
-
-            if app.intent.properties.is_empty() {
-                tracing::warn!(app = %app.name, "no properties in structured intent");
-                errors.push(IntentError::NoProperties);
-            }
-
-            for prop in &app.intent.properties {
-                if !cap_names.contains(&prop.capability) {
-                    tracing::warn!(
-                        property = %prop.action,
-                        capability = %prop.capability,
-                        "property references undeclared capability"
-                    );
-                    errors.push(IntentError::UndefinedCapabilityRef {
-                        property: prop.action.clone(),
-                        capability: prop.capability.clone(),
-                    });
-                }
-            }
-
-            let referenced: HashSet<&str> = app.intent.properties.iter().map(|p| p.capability.as_str()).collect();
-            for cap in &app.capabilities {
-                if !referenced.contains(cap.name.as_str()) {
-                    tracing::warn!(name = %cap.name, "declared capability not referenced by any property");
-                    errors.push(IntentError::UnusedCapability { name: cap.name.clone() });
-                }
-            }
+    if app.intent.description.trim().is_empty() {
+        errors.push(IntentError::EmptyDescription);
+    }
+    if !app.capabilities.is_empty() && app.intent.properties.is_empty() {
+        errors.push(IntentError::NoProperties);
+    }
+    let mut referenced = HashSet::new();
+    for prop in &app.intent.properties {
+        if !cap_names.contains(&prop.capability) {
+            errors.push(IntentError::UndefinedCapabilityRef {
+                property: prop.action.clone(),
+                capability: prop.capability.clone(),
+            });
+        }
+        referenced.insert(&prop.capability);
+    }
+    for cap in &app.capabilities {
+        if !referenced.contains(&cap.name) {
+            tracing::warn!(name = %cap.name, "declared capability not referenced by any property");
+            errors.push(IntentError::UnusedCapability { name: cap.name.clone() });
         }
     }
 }
@@ -505,19 +538,45 @@ mod tests {
     }
 
     #[test]
+    fn application_references_require_declarations_even_with_empty_capabilities() {
+        let program = parse_intent(
+            "application a:\n  intent:\n    description: test\n    properties:\n      - uses math to calculate",
+        );
+        assert!(matches!(
+            validate_for_expansion(&program),
+            Err(IntentError::UndefinedCapabilityRef { .. })
+        ));
+        assert_eq!(
+            validate_for_expansion(&parse_intent("application a:\n  intent: hello")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn new_crates_are_rejected_before_generation() {
+        let program = parse_intent(
+            "application a:\n  capabilities:\n    engine: new crate\n  intent:\n    description: test\n    properties:\n      - uses engine to run",
+        );
+        assert!(matches!(
+            validate_for_expansion(&program),
+            Err(IntentError::UnsupportedNewCrate { .. })
+        ));
+    }
+
+    #[test]
     fn duplicate_app_capability_names() {
         let prog = IntentProgram {
-            applications: vec![crate::ast::Application {
+            applications: vec![Application {
                 name: "app".to_owned(),
                 args: crate::ast::ArgsDef::default(),
                 capabilities: vec![
                     crate::ast::CapabilityDef {
                         name: "builtins".to_owned(),
-                        kind: crate::ast::CapabilityKind::Import { path: None },
+                        kind: CapabilityKind::Import { path: None },
                     },
                     crate::ast::CapabilityDef {
                         name: "builtins".to_owned(),
-                        kind: crate::ast::CapabilityKind::Import { path: None },
+                        kind: CapabilityKind::Import { path: None },
                     },
                 ],
                 environment: vec![],
@@ -544,12 +603,12 @@ mod tests {
     #[test]
     fn undefined_capability_ref_in_property() {
         let prog = IntentProgram {
-            applications: vec![crate::ast::Application {
+            applications: vec![Application {
                 name: "app".to_owned(),
                 args: crate::ast::ArgsDef::default(),
                 capabilities: vec![crate::ast::CapabilityDef {
                     name: "builtins".to_owned(),
-                    kind: crate::ast::CapabilityKind::Import { path: None },
+                    kind: CapabilityKind::Import { path: None },
                 }],
                 environment: vec![],
                 intent: crate::ast::StructuredIntent {
@@ -577,12 +636,12 @@ mod tests {
     #[test]
     fn empty_description_error() {
         let prog = IntentProgram {
-            applications: vec![crate::ast::Application {
+            applications: vec![Application {
                 name: "app".to_owned(),
                 args: crate::ast::ArgsDef::default(),
                 capabilities: vec![crate::ast::CapabilityDef {
                     name: "builtins".to_owned(),
-                    kind: crate::ast::CapabilityKind::Import { path: None },
+                    kind: CapabilityKind::Import { path: None },
                 }],
                 environment: vec![],
                 intent: crate::ast::StructuredIntent {
@@ -606,12 +665,12 @@ mod tests {
     #[test]
     fn no_properties_error() {
         let prog = IntentProgram {
-            applications: vec![crate::ast::Application {
+            applications: vec![Application {
                 name: "app".to_owned(),
                 args: crate::ast::ArgsDef::default(),
                 capabilities: vec![crate::ast::CapabilityDef {
                     name: "builtins".to_owned(),
-                    kind: crate::ast::CapabilityKind::Import { path: None },
+                    kind: CapabilityKind::Import { path: None },
                 }],
                 environment: vec![],
                 intent: crate::ast::StructuredIntent {
@@ -632,17 +691,17 @@ mod tests {
     #[test]
     fn unused_capability_warning() {
         let prog = IntentProgram {
-            applications: vec![crate::ast::Application {
+            applications: vec![Application {
                 name: "app".to_owned(),
                 args: crate::ast::ArgsDef::default(),
                 capabilities: vec![
                     crate::ast::CapabilityDef {
                         name: "builtins".to_owned(),
-                        kind: crate::ast::CapabilityKind::Import { path: None },
+                        kind: CapabilityKind::Import { path: None },
                     },
                     crate::ast::CapabilityDef {
                         name: "unused".to_owned(),
-                        kind: crate::ast::CapabilityKind::NewModule,
+                        kind: CapabilityKind::NewModule,
                     },
                 ],
                 environment: vec![],
@@ -657,6 +716,7 @@ mod tests {
             types: vec![],
             modules: vec![],
         };
+        assert_eq!(validate_for_expansion(&prog), Ok(()));
         let errors = validate(&prog);
         assert!(
             errors.iter().any(|e| matches!(

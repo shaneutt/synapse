@@ -123,6 +123,7 @@ fn expand_core(
 ) -> Result<ExpandedApplication, IntentError> {
     tracing::debug!(use_llm, "expanding intent program");
 
+    validator::validate_for_expansion(program)?;
     if !program.applications.is_empty() && !use_llm {
         return Err(IntentError::LlmUnavailable {
             message: "application expansion requires LLM (remove --no-llm)".to_owned(),
@@ -133,11 +134,6 @@ fn expand_core(
         let app = &program.applications[0];
         tracing::info!(name = %app.name, "expanding application directly to .synapse");
         return expand_application_with_modules(app, apis);
-    }
-
-    let errors = validator::validate(program);
-    if !errors.is_empty() {
-        return Err(errors.into_iter().next().unwrap());
     }
 
     let mut output = String::new();

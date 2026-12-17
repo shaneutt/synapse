@@ -20,6 +20,10 @@ use crate::{
 /// let tokens = lex("module m:\n  capability f:\n    input: Int n\n    output: Int\n    intent: compute factorial\n").unwrap();
 /// let program = parse(&tokens).unwrap();
 /// assert_eq!(program.modules.len(), 1);
+/// let app = parse(&lex("application demo:\n  args:\n    flag: --offset Int default -2\n  intent: count").unwrap()).unwrap();
+/// assert_eq!(app.applications[0].args.flags[0].default.as_deref(), Some("-2"));
+/// let broken = lex("module m:\n  pipeline p:\n    f(x) ->").unwrap();
+/// assert!(parse(&broken).is_err());
 /// ```
 ///
 /// [`IntentProgram`]: crate::ast::IntentProgram
@@ -190,6 +194,10 @@ impl<'t> Parser<'t> {
         }
 
         self.expect(&TokenKind::Dedent)?;
+        // Only the single-line form supports an implicit empty properties list.
+        if properties.is_empty() {
+            return Err(IntentError::NoProperties);
+        }
         Ok(StructuredIntent {
             description,
             properties,
@@ -223,24 +231,16 @@ impl<'t> Parser<'t> {
         self.expect(&TokenKind::Uses)?;
         let capability = self.expect_any_word()?;
 
-        if self.at_identifier_matching("to") {
-            self.advance();
-        }
-
-        let mut action_parts = Vec::new();
-        while !self.at(&TokenKind::Newline) && !self.at_eof() {
-            let tok = self.advance();
-            match tok.kind {
-                TokenKind::Identifier(s) => action_parts.push(s),
-                other => action_parts.push(other.describe().trim_matches('\'').to_owned()),
-            }
+        let mut action = self.expect_free_text()?;
+        if action
+            .strip_prefix("to")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            let start = action.len() - action[2..].trim_start().len();
+            action.drain(..start);
         }
         self.expect(&TokenKind::Newline)?;
-
-        Ok(Property {
-            capability,
-            action: action_parts.join(" "),
-        })
+        Ok(Property { capability, action })
     }
 
     /// Parses the `capabilities:` section.
@@ -398,23 +398,15 @@ impl<'t> Parser<'t> {
         self.expect(&TokenKind::DashDash)?;
         let (long_name, _) = self.expect_identifier()?;
 
-        let mut ty = None;
-        let mut default = None;
-
-        if !self.at(&TokenKind::Newline) && self.at_identifier() {
-            let (type_name, _) = self.expect_identifier()?;
-            if type_name == "default" {
-                ty = None;
-                default = Some(self.consume_default_value()?);
-            } else {
-                ty = Some(type_name);
-                if self.at(&TokenKind::Default) {
-                    self.advance();
-                    default = Some(self.consume_default_value()?);
-                }
-            }
-        }
-
+        let ty = if self.at_identifier() {
+            Some(self.expect_identifier()?.0)
+        } else {
+            None
+        };
+        let default = match &ty {
+            Some(ty) => self.parse_default(ty)?,
+            None => None,
+        };
         self.expect(&TokenKind::Newline)?;
         Ok(FlagDef { long_name, default, ty })
     }
@@ -458,11 +450,7 @@ impl<'t> Parser<'t> {
         self.expect(&TokenKind::From)?;
         let (var_name, _) = self.expect_identifier()?;
 
-        let mut default = None;
-        if self.at(&TokenKind::Default) {
-            self.advance();
-            default = Some(self.consume_default_value()?);
-        }
+        let default = self.parse_default(&ty)?;
 
         self.expect(&TokenKind::Newline)?;
         Ok(EnvVar {
@@ -473,18 +461,37 @@ impl<'t> Parser<'t> {
         })
     }
 
-    /// Consumes an identifier or integer literal as a default value string.
-    fn consume_default_value(&mut self) -> Result<String, IntentError> {
+    /// Parses an optional default and checks scalar literals before Rust emission.
+    fn parse_default(&mut self, ty: &str) -> Result<Option<String>, IntentError> {
+        if !self.at(&TokenKind::Default) {
+            return Ok(None);
+        }
+        self.advance();
+        let negative = ty == "Int" && self.at(&TokenKind::Dash);
+        if negative {
+            self.advance();
+        }
         let tok = self.advance();
-        match tok.kind {
-            TokenKind::Identifier(val) | TokenKind::FreeText(val) => Ok(val),
-            _ => Err(IntentError::Unexpected {
+        let TokenKind::Identifier(mut value) = tok.kind else {
+            return Err(IntentError::Unexpected {
                 line: tok.span.line,
                 column: tok.span.column,
                 expected: "default value".to_owned(),
                 found: tok.kind.to_string(),
-            }),
+            });
+        };
+        if negative {
+            value.insert(0, '-');
         }
+        if (ty == "Int" && value.parse::<i64>().is_err()) || (ty == "Bool" && value.parse::<bool>().is_err()) {
+            return Err(IntentError::Unexpected {
+                line: tok.span.line,
+                column: tok.span.column,
+                expected: format!("{ty} default"),
+                found: "invalid literal".to_owned(),
+            });
+        }
+        Ok(Some(value))
     }
 
     // ---------------------------------------------------------------------------
@@ -688,6 +695,10 @@ impl<'t> Parser<'t> {
 
             if self.at(&TokenKind::Arrow) {
                 self.advance();
+                self.skip_newlines();
+                if !self.at_identifier() {
+                    return Err(self.unexpected("pipeline step after '->'"));
+                }
             } else if self.at(&TokenKind::Newline) {
                 self.advance();
                 if !self.at(&TokenKind::Dedent) && !self.at_eof() && self.at(&TokenKind::Indent) {
@@ -771,13 +782,6 @@ impl<'t> Parser<'t> {
     /// [`Identifier`]: TokenKind::Identifier
     fn at_identifier(&self) -> bool {
         matches!(self.peek().kind, TokenKind::Identifier(_))
-    }
-
-    /// Returns `true` if the current token is an [`Identifier`] with the given value.
-    ///
-    /// [`Identifier`]: TokenKind::Identifier
-    fn at_identifier_matching(&self, value: &str) -> bool {
-        matches!(&self.peek().kind, TokenKind::Identifier(s) if s == value)
     }
 
     /// Skips consecutive newline tokens.
@@ -877,6 +881,47 @@ impl<'t> Parser<'t> {
 mod tests {
     use super::*;
     use crate::lexer::lex;
+
+    #[test]
+    fn signed_flag_and_environment_defaults() {
+        let source = "application demo:\n  args:\n    flag: --offset Int default -1\n  environment:\n    - Int low from LOW default -9223372036854775808\n  intent: demo";
+        let program = parse_ok(source);
+        let app = &program.applications[0];
+        assert_eq!(app.args.flags[0].default.as_deref(), Some("-1"));
+        assert_eq!(app.environment[0].default.as_deref(), Some("-9223372036854775808"));
+        for invalid in ["Int default -", "Int default -9223372036854775809", "Bool default yes"] {
+            let error = parse_err(&source.replace("Int default -1", invalid));
+            assert!(matches!(error, IntentError::Unexpected { line: 3, .. }));
+        }
+    }
+
+    #[test]
+    fn preserve_action_prose() {
+        let source = "application demo:\n  intent:\n    description: greet\n    properties:\n      - uses printer to print f(x),  \"café!\"\n      - uses printer today!";
+        let program = parse_ok(source);
+        let properties = &program.applications[0].intent.properties;
+        assert_eq!(properties[0].action, "print f(x),  \"café!\"");
+        assert_eq!(properties[1].action, "today!");
+    }
+
+    #[test]
+    fn reject_missing_properties_and_dangling_arrows() {
+        assert_eq!(
+            parse_err("application demo:\n  intent:\n    description: empty"),
+            IntentError::NoProperties
+        );
+        let prefix = "module demo:\n  pipeline p:\n    f(x) ->";
+        for suffix in ["", "\n", "\n  pipeline q:\n    f(y)"] {
+            let e = parse_err(&format!("{prefix}{suffix}"));
+            assert!(e.to_string().contains("pipeline step"));
+        }
+        assert_eq!(
+            parse_ok(&format!("{prefix}\n    g(y)")).modules[0].pipelines[0]
+                .steps
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn parse_empty_module() {

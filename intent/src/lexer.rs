@@ -6,8 +6,7 @@ use crate::{
 /// Tokenizes intent source into a stream of [`Token`]s.
 ///
 /// Handles YAML-like indentation via [`Indent`]/[`Dedent`] tokens.
-/// After `intent:`, everything to end-of-line is captured as
-/// [`FreeText`].
+/// Intent phrases, descriptions and property actions are [`FreeText`].
 ///
 /// # Errors
 ///
@@ -18,6 +17,15 @@ use crate::{
 /// # use intent::token::TokenKind;
 /// let tokens = lex("types:\n").unwrap();
 /// assert_eq!(tokens[0].kind, TokenKind::Types);
+/// let tokens = lex("print_intent: import\n- uses print_intent to say café!\n").unwrap();
+/// assert_eq!(tokens[2].kind, TokenKind::Import);
+/// assert!(
+///     tokens
+///         .iter()
+///         .any(|t| t.kind == TokenKind::FreeText("to say café!".into()))
+/// );
+/// assert!(lex("x:\n  y:\n z:").is_err());
+/// assert!(lex("\"broken\nnext:").is_err());
 /// ```
 ///
 /// [`Token`]: crate::token::Token
@@ -46,9 +54,6 @@ struct Lexer<'src> {
     column: u32,
     /// Stack of indentation levels.
     indent_stack: Vec<u32>,
-    /// Set when we just emitted the `intent` keyword + colon;
-    /// signals that the rest of the line is free text.
-    intent_mode: bool,
 }
 
 impl<'src> Lexer<'src> {
@@ -60,7 +65,6 @@ impl<'src> Lexer<'src> {
             line: 1,
             column: 1,
             indent_stack: vec![0],
-            intent_mode: false,
         }
     }
 
@@ -96,7 +100,8 @@ impl<'src> Lexer<'src> {
             return Ok(());
         }
 
-        self.emit_indent_tokens(indent, tokens);
+        self.emit_indent_tokens(indent, tokens)?;
+        let line_start = tokens.len();
 
         while !self.is_at_end() && !self.at_newline() {
             self.skip_inline_spaces();
@@ -104,16 +109,21 @@ impl<'src> Lexer<'src> {
                 break;
             }
 
-            if self.intent_mode {
+            let line = &tokens[line_start..];
+            let prose = match line {
+                [key, separator] => {
+                    matches!(key.kind, TokenKind::Intent | TokenKind::Description) && separator.kind == TokenKind::Colon
+                },
+                [dash, uses, _] => dash.kind == TokenKind::Dash && uses.kind == TokenKind::Uses,
+                _ => false,
+            };
+            if prose {
                 tokens.push(self.lex_free_text());
-                self.intent_mode = false;
                 break;
             }
 
             tokens.push(self.lex_token()?);
         }
-
-        self.intent_mode = false;
 
         tokens.push(Token {
             kind: TokenKind::Newline,
@@ -124,7 +134,7 @@ impl<'src> Lexer<'src> {
     }
 
     /// Emits [`Indent`] or [`Dedent`] tokens for a change in indentation.
-    fn emit_indent_tokens(&mut self, indent: u32, tokens: &mut Vec<Token>) {
+    fn emit_indent_tokens(&mut self, indent: u32, tokens: &mut Vec<Token>) -> Result<(), IntentError> {
         let current = *self.indent_stack.last().unwrap();
 
         if indent > current {
@@ -143,7 +153,14 @@ impl<'src> Lexer<'src> {
                     span: self.span(),
                 });
             }
+            if self.indent_stack.last() != Some(&indent) {
+                return Err(IntentError::InconsistentIndent {
+                    line: self.line,
+                    column: self.column,
+                });
+            }
         }
+        Ok(())
     }
 
     // ---------------------------------------------------------------------------
@@ -156,7 +173,7 @@ impl<'src> Lexer<'src> {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => Ok(self.lex_word()),
             b'0'..=b'9' => Ok(self.lex_number()),
             b'.' => Ok(self.lex_path()),
-            b'"' => Ok(self.lex_quoted_string()),
+            b'"' => self.lex_quoted_string(),
             b':' => Ok(self.single_char(TokenKind::Colon)),
             b',' => Ok(self.single_char(TokenKind::Comma)),
             b'(' => Ok(self.single_char(TokenKind::OpenParen)),
@@ -296,30 +313,25 @@ impl<'src> Lexer<'src> {
     /// Lexes a `"quoted"` string literal as an [`Identifier`] token (without quotes).
     ///
     /// [`Identifier`]: TokenKind::Identifier
-    fn lex_quoted_string(&mut self) -> Token {
-        let start_col = self.column;
+    fn lex_quoted_string(&mut self) -> Result<Token, IntentError> {
+        let span = self.span();
         self.advance();
-        let start_pos = self.pos;
-
-        while let Some(b) = self.peek() {
-            if b == b'"' {
-                break;
+        let start = self.pos;
+        while !self.is_at_end() && !self.at_newline() {
+            if self.peek() == Some(b'"') {
+                let value = self.source[start..self.pos].to_owned();
+                self.advance();
+                return Ok(Token {
+                    kind: TokenKind::Identifier(value),
+                    span,
+                });
             }
             self.advance();
         }
-
-        let text = self.source[start_pos..self.pos].to_owned();
-        if self.peek() == Some(b'"') {
-            self.advance();
-        }
-
-        Token {
-            kind: TokenKind::Identifier(text),
-            span: Span {
-                line: self.line,
-                column: start_col,
-            },
-        }
+        Err(IntentError::UnterminatedString {
+            line: span.line,
+            column: span.column,
+        })
     }
 
     /// Lexes `-` (dash), `->` (arrow), or `--` (dash-dash prefix).
@@ -394,20 +406,7 @@ impl<'src> Lexer<'src> {
         let span = self.span();
         self.advance();
 
-        if matches!(kind, TokenKind::Colon) {
-            self.check_intent_mode();
-        }
-
         Token { kind, span }
-    }
-
-    /// Sets `intent_mode` if the most recently produced keyword was
-    /// `intent` or `description`.
-    fn check_intent_mode(&mut self) {
-        let before_colon = self.source[..self.pos - 1].trim_end();
-        if before_colon.ends_with("intent") || before_colon.ends_with("description") {
-            self.intent_mode = true;
-        }
     }
 
     // ---------------------------------------------------------------------------
@@ -485,6 +484,35 @@ impl<'src> Lexer<'src> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_starts_only_after_structural_tokens() {
+        let tokens =
+            lex_ok("print_intent: import\nmy_description: new module\n- uses print_intent to print \"café!\"\n");
+        let k = kinds(&tokens);
+        assert!(k.contains(&TokenKind::Import));
+        assert!(k.contains(&TokenKind::New));
+        assert!(k.contains(&TokenKind::FreeText("to print \"café!\"".to_owned())));
+    }
+
+    #[test]
+    fn quote_ends_on_its_own_line_or_reports_the_opening_location() {
+        for ending in ["", "\r\n  intent: demo", "\nnext", "\r"] {
+            let source = format!("a\n  \"oops{ending}");
+            assert_eq!(
+                lex(&source),
+                Err(IntentError::UnterminatedString { line: 2, column: 3 })
+            );
+        }
+    }
+
+    #[test]
+    fn dedent_must_land_on_an_existing_indent() {
+        assert_eq!(
+            lex("application demo:\n  capabilities:\n    builtins: import\n   intent: demo"),
+            Err(IntentError::InconsistentIndent { line: 4, column: 4 })
+        );
+    }
 
     #[test]
     fn empty_source() {

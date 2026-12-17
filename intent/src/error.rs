@@ -28,6 +28,24 @@ pub enum IntentError {
         ch: char,
     },
 
+    /// A quoted value ran past the end of its source line.
+    #[error("{line}:{column}: unterminated quoted string")]
+    UnterminatedString {
+        /// Position of the opening quote.
+        line: u32,
+        /// Column of the opening quote.
+        column: u32,
+    },
+
+    /// A dedent that does not return to an earlier indentation level.
+    #[error("{line}:{column}: inconsistent indentation")]
+    InconsistentIndent {
+        /// Line containing the misaligned text.
+        line: u32,
+        /// First text column.
+        column: u32,
+    },
+
     /// A token was found where a different one was expected.
     #[error("{line}:{column}: expected {expected}, found {found}")]
     Unexpected {
@@ -110,6 +128,13 @@ pub enum IntentError {
         name: String,
         /// The validation error message.
         message: String,
+    },
+
+    /// An application requests generation of an unsupported crate.
+    #[error("capability '{name}': new crate is unsupported, use new module or import rust crate")]
+    UnsupportedNewCrate {
+        /// Capability that requested the crate.
+        name: String,
     },
 
     /// A property references an undeclared capability.
