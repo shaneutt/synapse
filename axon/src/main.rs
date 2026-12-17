@@ -1,24 +1,9 @@
 #![deny(unsafe_code)]
 //! Axon CLI: the Synapse build tool binary.
 
-// These modules are also `pub` in lib.rs for external consumers.
-// The binary re-declares them privately; suppress unreachable_pub
-// because the items legitimately need to be `pub` for the library.
-/// Build pipeline.
-#[allow(unreachable_pub)]
-mod build;
-/// Build cache.
-#[allow(unreachable_pub)]
-mod cache;
-/// Capability API resolution.
-#[allow(unreachable_pub)]
-mod capabilities;
-/// Project configuration.
-#[allow(unreachable_pub)]
-mod project;
+use std::{ffi::OsString, fs, path::PathBuf, process::Command};
 
-use std::{fs, path::PathBuf, process::Command};
-
+use axon::{build, project};
 use clap::{Parser, Subcommand};
 
 // ---------------------------------------------------------------------------
@@ -67,6 +52,9 @@ enum Cmd {
     },
     /// Build and run the project.
     Run {
+        /// Arguments for the application. Use `--` before application flags.
+        #[arg(trailing_var_arg = true)]
+        args: Vec<OsString>,
         /// Disable LLM fallback for intent expansion.
         #[arg(long)]
         no_llm: bool,
@@ -113,39 +101,35 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             print!("{synapse}");
             Ok(())
         },
-        Cmd::New { name } => scaffold(&name),
-        Cmd::Run { no_llm, force } => {
+        Cmd::New { name } => {
+            project::scaffold(std::path::Path::new(&name))?;
+            eprintln!("created project: {name}");
+            Ok(())
+        },
+        Cmd::Run { args, no_llm, force } => {
             let dir = std::env::current_dir()?;
             let config = project::load_config(&dir)?;
             build::build(&dir, &config, !no_llm, force)?;
 
             let bin = build::binary_path(&dir, &config.project.name);
-            let status = Command::new(&bin).status()?;
+            let status = Command::new(&bin).args(args).status()?;
             std::process::exit(status.code().unwrap_or(1));
         },
     }
 }
 
-// ---------------------------------------------------------------------------
-// Project Scaffolding
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Creates a new Synapse project directory.
-#[allow(clippy::print_stderr)]
-fn scaffold(name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let root = PathBuf::from(name);
-    fs::create_dir_all(root.join("src"))?;
-
-    fs::write(
-        root.join("synapse.toml"),
-        format!(
-            "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
-             [build]\nentry = \"src/main.synapse\"\n"
-        ),
-    )?;
-
-    fs::write(root.join("src/main.synapse"), "function main() -> Int\n  returns 0\n")?;
-
-    eprintln!("created project: {name}");
-    Ok(())
+    #[test]
+    fn run_distinguishes_build_options_from_program_arguments() {
+        let cli = Cli::try_parse_from(["axon", "run", "--no-llm", "--", "--force", "two words"]).unwrap();
+        let Cmd::Run { args, no_llm, force } = cli.command else {
+            panic!("expected run")
+        };
+        assert!(no_llm);
+        assert!(!force);
+        assert_eq!(args, ["--force", "two words"]);
+    }
 }

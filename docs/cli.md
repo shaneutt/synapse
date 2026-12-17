@@ -53,7 +53,8 @@ The Synapse build tool. Manages projects defined by a
 ### `axon new <name>`
 
 Scaffold a new Synapse project. Creates a directory
-with `synapse.toml` and `src/main.synapse`.
+with `synapse.toml` and `src/main.synapse`. An existing destination
+is left untouched and reported as an error.
 
 ```console
 axon new my-project
@@ -98,10 +99,11 @@ Type-check the project without compiling. Expands
 axon check
 ```
 
-### `axon run [--no-llm] [--force]`
+### `axon run [--no-llm] [--force] [--] [args...]`
 
 Build and run the project in one step. Equivalent to
-`axon build` followed by executing the binary.
+`axon build` followed by executing the binary. Use `--` to separate application flags from
+Axon options, as in `axon run -- --verbose input.txt`.
 
 | Flag | Description |
 |------|-------------|
