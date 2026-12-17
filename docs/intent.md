@@ -183,22 +183,33 @@ or expanded by an LLM into `.synapse` code.
 
 ### Built-in Templates
 
-| Keyword in Intent | Pattern |
-| ------------------- | --------- |
-| `factorial` | Recursive match on 0/n |
-| `fibonacci`, `fib` | Linear recursion with two consecutive values |
-| `sum` | Recursive list fold |
-| `length`, `count` | Recursive list count |
-| `reverse` | Accumulator pattern |
-| `map` | Double every integer |
-| `filter` | Keep strictly positive integers |
-| `gcd`, `greatest common` | Euclidean algorithm |
-| `power`, `exponent` | Recursive exponentiation |
-| `max`, `maximum` | Helper-based list scan |
-| `min`, `minimum` | Helper-based list scan |
+Templates require a complete supported phrase and a compatible
+signature. Matching ignores ASCII case, extra whitespace, an optional
+leading `compute` and a final period.
 
-Template matching requires whole keywords and compatible input and
-output types. A mismatch uses the same fallback as an unknown phrase.
+- **Factorial** accepts `factorial`, `factorial of n` and
+  `factorial using recursion`.
+- **Fibonacci** accepts `fib`, `fibonacci`, `fibonacci of n`,
+  `fibonacci number` and `nth fibonacci number`.
+- **Sum** accepts `sum`, `sum elements`, `sum all elements` and
+  `sum all elements using recursion`.
+- **Length** accepts `length`, `length of list`, `count` and `count elements`.
+- **Reverse** accepts `reverse` and `reverse list`.
+- **Doubling each integer** accepts `map double` and `map double over list`.
+- **Keeping integers greater than zero** accepts `filter positives`,
+  `filter positive integers`, `filter positive values`,
+  `filter positives from list`, `filter positive values from list` and
+  `filter the list to keep only positive integers`.
+- **Greatest common divisor** accepts `gcd`, `greatest common divisor` and
+  `gcd using euclidean algorithm`.
+- **Exponentiation** accepts `power`, `exponent` and `power/exponent`.
+- **Maximum** accepts `max`, `maximum`, `find maximum` and `find maximum in list`.
+- **Minimum** accepts `min`, `minimum`, `find minimum` and `find minimum in list`.
+
+If you previously used bare `map` or `filter`, specify the operation
+explicitly. Unrecognized phrases such as `map triple over list`,
+`filter negative integers` or `count distinct elements` use the model
+when enabled. With `--no-llm`, expansion stops with `NoTemplateMatch`.
 
 The Fibonacci template accepts indices 0 through 92, the largest
 index whose result fits in an `Int`. It returns -1 for negative

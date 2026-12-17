@@ -83,6 +83,54 @@ fn math(intent: &str) -> String {
 }
 
 #[test]
+fn filters_with_different_predicates_take_different_expansion_paths() {
+    let project = Project::new("main.synapse");
+    let positive = "module selection:
+  capability keep:
+    input: List<Int> xs
+    output: List<Int>
+    intent: filter the list to keep only positive integers";
+    let expand = ["expand", "selection.intent", "--no-llm"];
+    project.write("selection.intent", positive);
+    let supported = project.axon(&expand);
+    assert!(supported.status.success(), "{supported:?}");
+    project.write("selection.intent", &positive.replace("positive", "negative"));
+    let rejected = project.axon(&expand);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("no template matches intent"));
+    assert!(!project.exists("claude.log"));
+
+    project.write(
+        "main.response",
+        "function keep(List<Int> xs) -> List<Int>
+  returns match xs
+    when Nil -> Nil
+    when Cons(x, rest) -> match x < 0
+      when true -> Cons(x, keep(rest))
+      otherwise -> keep(rest)",
+    );
+    let generated = project.axon(&["expand", "selection.intent"]);
+    assert!(generated.status.success(), "{generated:?}");
+    assert_eq!(
+        fs::read_to_string(project.0.path().join("claude.log")).unwrap(),
+        "call\n"
+    );
+    let main = "
+function main(Int mode) -> List<Int>
+  returns match mode
+    when 0 -> keep(Nil)
+    otherwise -> keep(Cons(0 - 2, Cons(0, Cons(3, Nil))))
+";
+    for (code, expected) in [(supported.stdout, "[3]\n"), (generated.stdout, "[-2]\n")] {
+        let mut source = String::from_utf8(code).unwrap();
+        source.push_str(main);
+        project.write("main.synapse", &source);
+        project.succeeds(&["run", "--", "0"], b"[]\n");
+        project.succeeds(&["run", "--", "1"], expected.as_bytes());
+    }
+}
+
+#[test]
 fn check_and_failed_compilation_do_not_certify_an_old_binary() {
     let project = Project::new("src/main.intent");
     project.write("src/main.intent", &math("factorial"));

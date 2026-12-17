@@ -23,6 +23,9 @@ const MANIFEST_FILE: &str = "manifest.toml";
 /// Subdirectory for cached intent expansions.
 const EXPANDED_DIR: &str = "expanded";
 
+/// Bump when unchanged Intent source can select a different template.
+const INTENT_REVISION: u32 = 1;
+
 // ---------------------------------------------------------------------------
 // Manifest
 // ---------------------------------------------------------------------------
@@ -47,6 +50,9 @@ pub struct CacheManifest {
     /// Whether the intent compiler was allowed to use a model.
     #[serde(default)]
     pub use_llm: bool,
+    /// Expansion rules used for both cached source and its compiled binary.
+    #[serde(default)]
+    pub intent_revision: u32,
     /// Cargo owns freshness of its dependency graph.
     #[serde(default)]
     pub uses_cargo: bool,
@@ -81,6 +87,7 @@ impl CacheManifest {
             ..Self::default()
         };
         let inputs = if record.entry.ends_with(".intent") {
+            record.intent_revision = INTENT_REVISION;
             &mut record.intent
         } else {
             &mut record.files
@@ -261,6 +268,7 @@ pub(crate) fn matches_build(dir: &Path, config: &ProjectConfig, mode: Option<boo
         && record.rustc_args == cortex::NATIVE_RUSTC_ARGS
         && record.entry == config.build.entry
         && record.version == config.project.version
+        && (!is_intent || record.intent_revision == INTENT_REVISION)
         && (!is_intent || mode.is_none_or(|use_llm| use_llm == record.use_llm))
         && entry_hashes.contains_key(&record.entry)
         && output == Path::new(&record.output.binary_path)
@@ -515,6 +523,37 @@ mod tests {
             fs::remove_file(root.join("lib.synapse")).unwrap();
             assert!(!is_up_to_date(&root, &config));
         }
+    }
+
+    #[test]
+    fn old_template_rules_cannot_supply_a_binary_or_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("demo");
+        crate::project::scaffold(&root).unwrap();
+        let mut config = crate::project::load_config(&root).unwrap();
+        config.build.entry = "src/main.intent".into();
+        let entry = &config.build.entry;
+        let source =
+            "module math:\n  capability main:\n    input: Int n\n    output: Int\n    intent: factorial plus one";
+        fs::write(root.join(entry), source).unwrap();
+        let mut old = CacheManifest::new(&config, source, false);
+        old.intent_revision = 0;
+        let expanded = ExpandedApplication {
+            main_synapse: "function main(Int n) -> Int\n  returns 1".into(),
+            modules: HashMap::new(),
+        };
+        let fingerprint = hash_string(&toml::to_string(&old).unwrap());
+        store_application(&root, entry, &fingerprint, &expanded).unwrap();
+        let binary = crate::build::binary_path(&root, "demo");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, "old binary").unwrap();
+        old.output.binary_path = binary.display().to_string();
+        old.output.binary = hash_file(&binary).unwrap();
+        save_manifest(&root, &old).unwrap();
+
+        assert!(!is_up_to_date(&root, &config));
+        let err = crate::build::build(&root, &config, false, false).unwrap_err();
+        assert!(err.to_string().contains("no template matches intent"), "{err}");
     }
 
     #[test]

@@ -56,9 +56,10 @@ Intent validates the program before expansion.
   type checker use the same resolved and generated APIs.
   The entry point must match the declared arguments and
   environment bindings in order.
-- For Intent modules, the expander matches whole keywords
-  and compatible signatures against templates. Unmatched
-  capabilities can use the LLM unless `--no-llm` is set.
+- For Intent modules, the expander matches complete
+  [phrases](intent.md#built-in-templates) and compatible
+  signatures against templates. Unmatched capabilities
+  can use the LLM unless `--no-llm` is set.
   Pipelines become chained calls with local bindings.
 
 Cortex checks each LLM response and the complete expanded

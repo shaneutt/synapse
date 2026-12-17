@@ -169,6 +169,8 @@ executable still match the last successful build. Projects
 using Rust crates defer dependency checks to Cargo.
 
 Expansion records include the full entry path, inputs and all
-generated modules. A check can populate the expansion cache.
+generated modules. A change to the Intent expansion rules invalidates
+older Intent expansions and binaries. The first rebuild may call the
+model again. A check can populate the expansion cache.
 Only a successful build updates the binary manifest. Use
 `--force` to clear both caches before building.

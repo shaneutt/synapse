@@ -5,7 +5,8 @@ use crate::ast::Capability;
 /// Attempts to match a capability's intent phrase to a known template
 /// and generate the corresponding `.synapse` function body.
 ///
-/// Returns `None` if no template matches the intent phrase.
+/// Returns `None` unless the complete phrase and signature describe a
+/// supported operation. Extra conditions can change the requested result.
 ///
 /// ```
 /// # use intent::ast::*;
@@ -28,6 +29,9 @@ use crate::ast::Capability;
 /// let fib = expand_capability(&novel).unwrap();
 /// assert!(fib.contains("previous + current"));
 /// assert!(cortex::compile_check(&fib).is_ok());
+/// novel.intent = "compute Fibonacci modulo 10".to_owned();
+/// assert!(expand_capability(&novel).is_none());
+/// novel.intent = "compute Fibonacci".to_owned();
 /// novel.inputs.clear();
 /// assert!(expand_capability(&novel).is_none());
 /// ```
@@ -35,70 +39,67 @@ pub fn expand_capability(cap: &Capability) -> Option<String> {
     expand_with_names(cap, &HashSet::new())
 }
 
-/// Uses only whole keywords and templates implementing the declared signature.
+/// Matches the whole request so a qualifier cannot silently change the operation.
 /// The caller reserves all user declarations before assigning helper names.
 pub(crate) fn expand_with_names(cap: &Capability, reserved: &HashSet<&str>) -> Option<String> {
-    let phrase = cap.intent.to_ascii_lowercase();
-    let words = phrase
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty());
-    let has = |keyword: &str| words.clone().any(|word| word == keyword);
+    let mut phrase = String::with_capacity(cap.intent.len());
+    for word in cap.intent.split_whitespace() {
+        if !phrase.is_empty() {
+            phrase.push(' ');
+        }
+        phrase.push_str(word);
+    }
+    phrase.make_ascii_lowercase();
+    let phrase = phrase.strip_suffix('.').unwrap_or(&phrase);
+    let phrase = phrase.strip_prefix("compute ").unwrap_or(phrase);
     let output = |ty: &str| cap.output.as_deref().is_none_or(|declared| declared == ty);
+    let helper = || helper_name(cap, reserved);
 
     match cap.inputs.as_slice() {
-        [input] if input.ty == "Int" && output("Int") => {
-            if has("factorial") {
-                return Some(emit_factorial(cap));
-            }
-            if has("fibonacci") || has("fib") {
-                return Some(emit_fibonacci(cap, &helper_name(cap, reserved)));
-            }
+        [input] if input.ty == "Int" && output("Int") => match phrase {
+            "factorial" | "factorial of n" | "factorial using recursion" => Some(emit_factorial(cap)),
+            "fib" | "fibonacci" | "fibonacci of n" | "fibonacci number" | "nth fibonacci number" => {
+                Some(emit_fibonacci(cap, &helper()))
+            },
+            _ => None,
         },
-        [a, b] if a.ty == "Int" && b.ty == "Int" && output("Int") => {
-            if has("gcd")
-                || words
-                    .clone()
-                    .zip(words.clone().skip(1))
-                    .any(|pair| pair == ("greatest", "common"))
-            {
-                return Some(emit_gcd(cap));
-            }
-            if has("power") || has("exponent") {
-                return Some(emit_power(cap));
-            }
+        [left, right] if left.ty == "Int" && right.ty == "Int" && output("Int") => match phrase {
+            "gcd" | "greatest common divisor" | "gcd using euclidean algorithm" => Some(emit_gcd(cap)),
+            "power" | "exponent" | "power/exponent" => Some(emit_power(cap)),
+            _ => None,
         },
         [input] if input.ty.starts_with("List<") && input.ty.ends_with('>') => {
-            if input.ty == "List<Int>" && output("Int") {
-                if has("sum") {
-                    return Some(emit_sum(cap));
-                }
-                if has("maximum") || has("max") {
-                    return Some(emit_max(cap, &helper_name(cap, reserved)));
-                }
-                if has("minimum") || has("min") {
-                    return Some(emit_min(cap, &helper_name(cap, reserved)));
-                }
-            }
-            if output("Int") && (has("length") || has("count")) {
-                return Some(emit_length(cap));
-            }
-            if output(&input.ty) {
-                if has("reverse") {
-                    return Some(emit_reverse(cap, &helper_name(cap, reserved)));
-                }
-                if input.ty == "List<Int>" {
-                    if has("map") {
-                        return Some(emit_map(cap));
-                    }
-                    if has("filter") {
-                        return Some(emit_filter(cap));
-                    }
-                }
+            let integers = input.ty == "List<Int>";
+            match phrase {
+                "sum" | "sum elements" | "sum all elements" | "sum all elements using recursion"
+                    if integers && output("Int") =>
+                {
+                    Some(emit_sum(cap))
+                },
+                "max" | "maximum" | "find maximum" | "find maximum in list" if integers && output("Int") => {
+                    Some(emit_max(cap, &helper()))
+                },
+                "min" | "minimum" | "find minimum" | "find minimum in list" if integers && output("Int") => {
+                    Some(emit_min(cap, &helper()))
+                },
+                "length" | "length of list" | "count" | "count elements" if output("Int") => Some(emit_length(cap)),
+                "reverse" | "reverse list" if output(&input.ty) => Some(emit_reverse(cap, &helper())),
+                "map double" | "map double over list" if integers && output(&input.ty) => Some(emit_map(cap)),
+                "filter positives"
+                | "filter positive integers"
+                | "filter positive values"
+                | "filter positives from list"
+                | "filter positive values from list"
+                | "filter the list to keep only positive integers"
+                    if integers && output(&input.ty) =>
+                {
+                    Some(emit_filter(cap))
+                },
+                _ => None,
             }
         },
-        _ => {},
+        _ => None,
     }
-    None
 }
 
 /// The suffix keeps helpers for distinct capabilities disjoint. Append a
@@ -192,10 +193,7 @@ fn emit_reverse(cap: &Capability, helper: &str) -> String {
     )
 }
 
-/// Emits a recursive list map function.
-///
-/// The map applies `x * 2` as a default transform since intent
-/// phrases like "double" or "map" do not specify the operation.
+/// Doubles every integer in the input list.
 fn emit_map(cap: &Capability) -> String {
     let name = &cap.name;
     let param = first_param_name(cap);
@@ -208,9 +206,7 @@ fn emit_map(cap: &Capability) -> String {
     )
 }
 
-/// Emits a recursive list filter function.
-///
-/// Filters elements where `x > 0` as a default predicate.
+/// Keeps strictly positive integers in their original order.
 fn emit_filter(cap: &Capability) -> String {
     let name = &cap.name;
     let param = first_param_name(cap);
@@ -350,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn templates_require_keywords_and_compatible_types_and_arity() {
+    fn templates_require_supported_phrases_and_compatible_types_and_arity() {
         for cap in [
             make_cap("even", vec![("Int", "n")], "Bool", "determine if even"),
             make_cap("unknown", vec![("List<Int>", "xs")], "Int", "determine the result"),
@@ -368,6 +364,41 @@ mod tests {
         }
         let cap = make_cap("flip", vec![("List<Bool>", "acc")], "List<Bool>", "reverse");
         assert!(cortex::compile_check(&expand_capability(&cap).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn incomplete_or_modified_operations_do_not_select_a_template() {
+        for phrase in [
+            "map",
+            "map triple over list",
+            "map double over list then add one",
+            "filter",
+            "filter the list to keep only negative integers",
+            "filter non-positive values from list",
+            "filter positive values from list except 1",
+            "filter positives and reverse list",
+            "do not reverse list",
+        ] {
+            let cap = make_cap("transform", vec![("List<Int>", "xs")], "List<Int>", phrase);
+            assert!(expand_capability(&cap).is_none(), "{phrase}");
+        }
+        for phrase in [
+            "sum positive values",
+            "count distinct elements",
+            "maximum minus minimum",
+            "second min",
+        ] {
+            let cap = make_cap("reduce", vec![("List<Int>", "xs")], "Int", phrase);
+            assert!(expand_capability(&cap).is_none(), "{phrase}");
+        }
+        for phrase in ["factorial of n plus one", "fibonacci or factorial"] {
+            let cap = make_cap("calc", vec![("Int", "n")], "Int", phrase);
+            assert!(expand_capability(&cap).is_none(), "{phrase}");
+        }
+        for phrase in ["greatest common multiple", "gcd plus one", "power modulo 10"] {
+            let cap = make_cap("calc", vec![("Int", "a"), ("Int", "b")], "Int", phrase);
+            assert!(expand_capability(&cap).is_none(), "{phrase}");
+        }
     }
 
     #[test]
@@ -416,7 +447,7 @@ mod tests {
             "double_all",
             vec![("List<Int>", "xs")],
             "List<Int>",
-            "map double over list",
+            "  MAP  Double\tover list. ",
         );
         let code = expand_capability(&cap).unwrap();
         assert!(code.contains("Cons(x * 2, double_all(rest))"), "map transform: {code}");

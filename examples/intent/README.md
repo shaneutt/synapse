@@ -42,18 +42,19 @@ check the generated math module, save it to a file.
 ## Template Expansion (Deterministic)
 
 The expander recognizes 11 common patterns by matching
-whole keywords and checking the declared input and output types.
+[complete phrases](../../docs/intent.md#built-in-templates)
+and checking the declared input and output types.
 
-| Keyword in Intent | Template |
+| Example phrases | Template |
 |-------------------|----------|
 | `factorial` | Recursive `match 0 -> 1, n -> n * f(n-1)` |
 | `fibonacci`, `fib` | Linear recursion for indices 0 through 92, returning -1 outside this range |
 | `sum` | Recursive list fold adding elements |
 | `length`, `count` | Recursive list fold counting elements |
 | `reverse` | Accumulator-based list reversal |
-| `map` | Recursive list map (doubles each element) |
-| `filter` | Recursive list filter (keeps positives) |
-| `gcd`, `greatest common` | Euclidean algorithm with modulo |
+| `map double over list` | Double each integer |
+| `filter positive values from list` | Keep integers greater than zero |
+| `gcd`, `greatest common divisor` | Euclidean algorithm with modulo |
 | `power`, `exponent` | Recursive exponentiation |
 | `max`, `maximum` | Helper-based list scan for largest |
 | `min`, `minimum` | Helper-based list scan for smallest |
