@@ -81,6 +81,8 @@ pub fn generate_cargo_toml(project_name: &str, rust_crates: &[CrateSpec]) -> Str
     out.push_str("version = \"0.1.0\"\n");
     out.push_str("edition = \"2024\"\n\n[workspace]\n");
 
+    out.push_str("\n[profile.release]\noverflow-checks = true\n");
+
     if !rust_crates.is_empty() {
         out.push_str("\n[dependencies]\n");
         for spec in rust_crates {
@@ -1824,6 +1826,15 @@ mod tests {
             toml.contains("bar = { version = \"0.1.0\", git = \"https://github.com/x/bar\" }"),
             "combined dep:\n{toml}"
         );
+    }
+
+    #[test]
+    fn release_profiles_keep_overflow_checks() {
+        assert!(crate::NATIVE_RUSTC_ARGS.contains(&"-O"));
+        assert!(crate::NATIVE_RUSTC_ARGS.contains(&"strip=debuginfo"));
+        assert!(crate::NATIVE_RUSTC_ARGS.contains(&"overflow-checks=on"));
+        let manifest = generate_cargo_toml("demo", &[]);
+        assert!(manifest.contains("[profile.release]\noverflow-checks = true"));
     }
 
     #[test]

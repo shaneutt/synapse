@@ -50,6 +50,9 @@ pub struct CacheManifest {
     /// Cargo owns freshness of its dependency graph.
     #[serde(default)]
     pub uses_cargo: bool,
+    /// Compiler settings for the recorded executable.
+    #[serde(default)]
+    pub rustc_args: Vec<String>,
     /// Higher priority import candidates absent at resolution time.
     #[serde(default)]
     pub absent: Vec<PathBuf>,
@@ -74,6 +77,7 @@ impl CacheManifest {
             entry: config.build.entry.clone(),
             version: config.project.version.clone(),
             use_llm,
+            rustc_args: cortex::NATIVE_RUSTC_ARGS.iter().copied().map(String::from).collect(),
             ..Self::default()
         };
         let inputs = if record.entry.ends_with(".intent") {
@@ -254,6 +258,7 @@ pub(crate) fn matches_build(dir: &Path, config: &ProjectConfig, mode: Option<boo
     let is_intent = record.entry.ends_with(".intent");
     let entry_hashes = if is_intent { &record.intent } else { &record.files };
     !record.uses_cargo
+        && record.rustc_args == cortex::NATIVE_RUSTC_ARGS
         && record.entry == config.build.entry
         && record.version == config.project.version
         && (!is_intent || mode.is_none_or(|use_llm| use_llm == record.use_llm))
@@ -489,6 +494,11 @@ mod tests {
             fs::write(&binary, "binary").unwrap();
             assert!(is_up_to_date(&root, &config));
             assert_eq!(matches_build(&root, &config, Some(false)), entry.ends_with(".synapse"));
+            manifest.rustc_args.clear();
+            save_manifest(&root, &manifest).unwrap();
+            assert!(!is_up_to_date(&root, &config));
+            manifest.rustc_args = cortex::NATIVE_RUSTC_ARGS.iter().copied().map(String::from).collect();
+            save_manifest(&root, &manifest).unwrap();
             fs::write(root.join("other.synapse"), "new").unwrap();
             assert!(!is_up_to_date(&root, &config));
             fs::remove_file(root.join("other.synapse")).unwrap();

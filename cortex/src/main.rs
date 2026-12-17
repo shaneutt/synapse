@@ -106,6 +106,7 @@ fn compile_to_rust(source: &str) -> Result<String, Box<dyn std::error::Error>> {
 /// when it stops reading before all of the source has been sent.
 fn compile_native(rust: &str, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut child = Command::new("rustc")
+        .args(cortex::NATIVE_RUSTC_ARGS)
         .args(["--crate-name", "synapse_output", "-", "-o"])
         .arg(output)
         .stdin(Stdio::piped())

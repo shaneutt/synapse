@@ -31,6 +31,24 @@ use typed_ast::TypedProgram;
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Use release optimization for native builds while retaining checked arithmetic.
+/// Strip bundled debug data so cache verification does not hash unused
+/// debugging sections. Cargo uses its release profile and checks overflow.
+///
+/// ```
+/// let flags = cortex::NATIVE_RUSTC_ARGS;
+/// assert!(flags.contains(&"-O") && flags.contains(&"overflow-checks=on"));
+/// assert!(flags.contains(&"strip=debuginfo"));
+/// ```
+pub const NATIVE_RUSTC_ARGS: &[&str] = &[
+    "--edition=2024",
+    "-O",
+    "-C",
+    "overflow-checks=on",
+    "-C",
+    "strip=debuginfo",
+];
+
 /// Errors from [`compile_check`].
 ///
 /// Wraps lex, parse, and type errors into a single type for callers

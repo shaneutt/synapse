@@ -224,3 +224,13 @@ fn run_passes_flags_and_positionals_to_a_generated_application() {
     project.succeeds(&["run", "--", "New York", "--port", "9000"], b"9000\n");
     project.succeeds(&["run", "--", "New York"], b"8080\n");
 }
+
+#[test]
+fn optimized_project_keeps_integer_overflow_checks() {
+    let project = Project::new("src/main.synapse");
+    project.write("src/main.synapse", "function main(Int n) -> Int\n  returns n + 1");
+    project.succeeds(&["run", "41"], b"42\n");
+    let overflow = project.axon(&["run", &i64::MAX.to_string()]);
+    assert!(!overflow.status.success());
+    assert!(String::from_utf8_lossy(&overflow.stderr).contains("overflow"));
+}

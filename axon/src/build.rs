@@ -159,7 +159,12 @@ pub fn build(dir: &Path, config: &ProjectConfig, use_llm: bool, force: bool) -> 
     if manifest.uses_cargo {
         compile_with_cargo(dir, &config.project.name, entry.rust_crates, &pending)?;
     } else {
-        let status = Command::new("rustc").arg(path).arg("-o").arg(&pending.0).status()?;
+        let status = Command::new("rustc")
+            .args(cortex::NATIVE_RUSTC_ARGS)
+            .arg(path)
+            .arg("-o")
+            .arg(&pending.0)
+            .status()?;
         if !status.success() {
             return Err("rustc compilation failed".into());
         }

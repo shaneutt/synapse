@@ -5,6 +5,12 @@ and **axon** (the build tool). Axon is the primary
 interface for project workflows; cortex handles
 single-file compilation.
 
+Both tools optimize native binaries for execution speed.
+Direct `rustc` invocations use `-O` and strip debug data.
+Cargo builds use the release profile. Both keep integer
+overflow checks enabled.
+Optimization can increase the time needed for a cold build.
+
 ## Cortex
 
 The Synapse compiler. Operates on individual

@@ -234,3 +234,23 @@ fn exhaustive_boxed_tail_patterns_use_structural_guards() {
         "3\n",
     );
 }
+
+#[test]
+fn optimized_native_binary_detects_arithmetic_overflow() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("main.synapse");
+    let bin = root.path().join("demo");
+    fs::write(&source, "function main(Int n) -> Int\n  returns n + 1").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cortex"))
+        .arg("compile")
+        .arg(&source)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    expect_output(Command::new(&bin).arg("41"), "42\n");
+    let overflow = Command::new(bin).arg(i64::MAX.to_string()).output().unwrap();
+    assert!(!overflow.status.success());
+    assert!(String::from_utf8_lossy(&overflow.stderr).contains("overflow"));
+}
