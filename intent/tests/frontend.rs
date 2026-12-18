@@ -64,3 +64,47 @@ fn invalid_bindings_are_rejected_before_the_expansion_mode_is_considered() {
         assert_eq!(expand(&program).unwrap_err(), error);
     }
 }
+
+#[test]
+fn pipeline_examples_use_distinct_first_bindings_and_the_final_result() {
+    let source = "module m:
+  capability gcd:
+    input: Int a, Int b
+    output: Int
+    intent: gcd
+    examples:
+      - gcd(2, 6) -> 2
+  capability reverse:
+    input: List<Int> xs
+    output: List<Int>
+    intent: reverse list
+  capability sum:
+    input: List<Int> xs
+    output: Int
+    intent: sum
+  pipeline repeated:
+    gcd(x, x)
+    examples:
+      - repeated(3) -> 3
+  pipeline total:
+    reverse(xs) -> sum(ys)
+    examples:
+      - total([1, -2]) -> -1
+      - total([]) -> 0";
+    let program = parse(&lex(source).unwrap()).unwrap();
+    let expanded = expand(&program).unwrap();
+    assert!(expanded.contains("function repeated(Int x) -> Int"));
+    assert!(expanded.contains("function total(List<Int> xs) -> Int"));
+    for (valid, invalid) in [
+        ("repeated(3)", "repeated(3, 3)"),
+        ("total([])", "total(0)"),
+        ("total([]) -> 0", "total([]) -> []"),
+        ("total([]) -> 0", "total([1, -2]) -> 0"),
+    ] {
+        let program = parse(&lex(&source.replace(valid, invalid)).unwrap()).unwrap();
+        assert!(
+            matches!(expand(&program), Err(IntentError::InvalidExample { .. })),
+            "{invalid}"
+        );
+    }
+}

@@ -96,6 +96,12 @@ pub enum TokenKind {
     OpenParen,
     /// `)` closing parenthesis.
     CloseParen,
+    /// Opening bracket of a list literal.
+    OpenBracket,
+    /// Closing bracket of a list literal.
+    CloseBracket,
+    /// A quoted example string, distinct from numeric or boolean literals.
+    StringLiteral(String),
     /// `<` opening angle bracket for generics.
     LessThan,
     /// `>` closing angle bracket for generics.
@@ -154,6 +160,9 @@ impl TokenKind {
             Self::Comma => "','",
             Self::OpenParen => "'('",
             Self::CloseParen => "')'",
+            Self::OpenBracket => "'['",
+            Self::CloseBracket => "']'",
+            Self::StringLiteral(_) => "string literal",
             Self::LessThan => "'<'",
             Self::GreaterThan => "'>'",
             Self::Identifier(_) => "identifier",

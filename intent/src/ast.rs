@@ -1,3 +1,7 @@
+use std::fmt;
+
+use crate::token::Span;
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -334,6 +338,7 @@ pub struct Module {
 /// ```
 /// # use intent::ast::*;
 /// let cap = Capability {
+///     examples: vec![],
 ///     name: "factorial".to_owned(),
 ///     inputs: vec![Param {
 ///         name: "n".to_owned(),
@@ -354,6 +359,8 @@ pub struct Capability {
     pub intent: String,
     /// The output type (if any).
     pub output: Option<String>,
+    /// Literal calls and expected results supplied by the author.
+    pub examples: Vec<Example>,
 }
 
 /// A typed parameter for a [`Capability`].
@@ -381,6 +388,7 @@ pub struct Param {
 /// ```
 /// # use intent::ast::*;
 /// let pipe = Pipeline {
+///     examples: vec![],
 ///     name: "pipe".to_owned(),
 ///     steps: vec![PipelineStep {
 ///         capability: "step_one".to_owned(),
@@ -395,6 +403,8 @@ pub struct Pipeline {
     pub name: String,
     /// Ordered steps to execute.
     pub steps: Vec<PipelineStep>,
+    /// Examples for the entire chain.
+    pub examples: Vec<Example>,
 }
 
 /// A single step in a [`Pipeline`].
@@ -415,4 +425,89 @@ pub struct PipelineStep {
     pub args: Vec<String>,
     /// The capability to invoke.
     pub capability: String,
+}
+
+/// One visible input and expected result, with the location of its list marker.
+///
+/// ```
+/// # use intent::{ast::Literal, lexer::lex, parser::parse, validator::validate_for_expansion};
+/// let src = "module m:\n  capability double:\n    input: List<Int> xs\n    output: List<Int>\n    intent: map double\n    examples:\n      - double([-2, 0]) -> [-4, 0]";
+/// let program = parse(&lex(src).unwrap()).unwrap();
+/// validate_for_expansion(&program).unwrap();
+/// let case = &program.modules[0].capabilities[0].examples[0];
+/// assert_eq!(case.span.line, 7);
+/// assert_eq!(case.expected, Literal::List(vec![Literal::Int(-4), Literal::Int(0)]));
+/// assert_eq!(case.to_string(), "double([-2, 0]) -> [-4, 0]");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Example {
+    /// Name of the enclosing capability or pipeline.
+    pub name: String,
+    /// Arguments in declaration order.
+    pub args: Vec<Literal>,
+    /// Required result of the call.
+    pub expected: Literal,
+    /// Start of the case in the Intent source.
+    pub span: Span,
+}
+
+/// A literal value in an example. Lists take their element type from the signature.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Literal {
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// Boolean truth value.
+    Bool(bool),
+    /// Decoded double-quoted string.
+    String(String),
+    /// Ordered, possibly empty list.
+    List(Vec<Literal>),
+}
+
+impl fmt::Display for Example {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}(", self.name)?;
+        format_literals(f, &self.args)?;
+        write!(f, ") -> {}", self.expected)
+    }
+}
+
+impl fmt::Display for Literal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::String(s) => {
+                f.write_str("\"")?;
+                for ch in s.chars() {
+                    match ch {
+                        '\n' => f.write_str("\\n")?,
+                        '\t' => f.write_str("\\t")?,
+                        '\r' => f.write_str("\\r")?,
+                        '\0' => f.write_str("\\0")?,
+                        '"' => f.write_str("\\\"")?,
+                        '\\' => f.write_str("\\\\")?,
+                        _ => write!(f, "{ch}")?,
+                    }
+                }
+                f.write_str("\"")
+            },
+            Self::List(values) => {
+                f.write_str("[")?;
+                format_literals(f, values)?;
+                f.write_str("]")
+            },
+        }
+    }
+}
+
+/// Uses the same comma separator for call arguments and list elements.
+fn format_literals(f: &mut fmt::Formatter<'_>, values: &[Literal]) -> fmt::Result {
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{value}")?;
+    }
+    Ok(())
 }

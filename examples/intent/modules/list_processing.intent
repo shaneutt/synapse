@@ -8,6 +8,9 @@ module list_processing:
     input: List<Int> xs
     output: List<Int>
     intent: filter positive values from list
+    examples:
+      - keep_positive([-2, 0, 3, 3]) -> [3, 3]
+      - keep_positive([]) -> []
 
   capability reverse:
     input: List<Int> xs
@@ -21,3 +24,6 @@ module list_processing:
 
   pipeline double_then_count:
     double_all(xs) -> list_length(doubled)
+    examples:
+      - double_then_count([3, -2, 0]) -> 3
+      - double_then_count([]) -> 0

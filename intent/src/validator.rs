@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cortex::token::TokenKind;
 
 use crate::{
-    ast::{Application, CapabilityKind, IntentProgram},
+    ast::{Application, Capability, CapabilityKind, Example, IntentProgram, Literal, Pipeline},
     error::IntentError,
     prompt,
 };
@@ -21,6 +21,7 @@ use crate::{
 /// 8. Applications have at least one property (when structured).
 /// 9. Application arguments and environment bindings are distinct, valid Synapse identifiers with type `String`, `Bool`
 ///    or `Int`.
+/// 10. Example calls match their declarations and agree on repeated inputs.
 ///
 /// # Errors
 ///
@@ -44,8 +45,7 @@ pub fn validate(program: &IntentProgram) -> Vec<IntentError> {
 
     check_duplicate_types(program, &mut errors);
     check_duplicate_modules(program, &mut errors);
-    check_duplicate_capabilities(program, &mut errors);
-    check_pipeline_references(program, &mut errors);
+    check_module_calls(program, &mut errors);
     check_type_references(program, &mut errors);
     check_missing_intents(program, &mut errors);
     for app in &program.applications {
@@ -138,46 +138,201 @@ fn check_duplicate_modules(program: &IntentProgram, errors: &mut Vec<IntentError
     }
 }
 
-/// Reports duplicate capability names within each module.
-fn check_duplicate_capabilities(program: &IntentProgram, errors: &mut Vec<IntentError>) {
-    for m in &program.modules {
-        let mut seen = HashSet::new();
-        for cap in &m.capabilities {
-            if !seen.insert(&cap.name) {
-                tracing::warn!(
-                    module = %m.name,
-                    capability = %cap.name,
-                    "duplicate capability name"
-                );
+/// The ordered arguments and result of a compiled pipeline.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PipelineSignature<'a> {
+    /// Parameter type and binding for each distinct first-step argument.
+    pub inputs: Vec<(&'a str, &'a str)>,
+    /// Return type of the last capability.
+    pub output: &'a str,
+}
+
+/// Derives the same signature for example validation and code generation.
+///
+/// # Errors
+///
+/// Returns an error for an empty pipeline, an unknown step, a wrong number
+/// of arguments, conflicting first-step bindings or incompatible adjacent steps.
+///
+/// ```
+/// # use intent::{lexer::lex, parser::parse, validator::pipeline_signature};
+/// let src = "module m:\n  capability gcd:\n    input: Int a, Int b\n    output: Int\n    intent: gcd\n  pipeline p:\n    gcd(x, x)";
+/// let program = parse(&lex(src).unwrap()).unwrap();
+/// let module = &program.modules[0];
+/// let signature = pipeline_signature(&module.pipelines[0], &module.capabilities).unwrap();
+/// assert_eq!(signature.inputs, [("Int", "x")]);
+/// assert_eq!(signature.output, "Int");
+/// ```
+pub fn pipeline_signature<'a>(
+    pipe: &'a Pipeline,
+    capabilities: &'a [Capability],
+) -> Result<PipelineSignature<'a>, IntentError> {
+    derive_signature(pipe, |name| capabilities.iter().find(|cap| cap.name == name))
+}
+
+/// Validation indexes capabilities once when checking several pipelines.
+fn derive_signature<'a>(
+    pipe: &'a Pipeline,
+    resolve: impl Fn(&str) -> Option<&'a Capability>,
+) -> Result<PipelineSignature<'a>, IntentError> {
+    if pipe.steps.is_empty() {
+        return Err(IntentError::CompilationFailed {
+            message: format!("pipeline '{}' has no steps", pipe.name),
+        });
+    }
+    let mut inputs = Vec::new();
+    let mut bindings = HashMap::new();
+    let mut output: Option<&str> = None;
+    for (i, step) in pipe.steps.iter().enumerate() {
+        let cap = resolve(&step.capability).ok_or_else(|| IntentError::UndefinedCapability {
+            pipeline: pipe.name.clone(),
+            capability: step.capability.clone(),
+        })?;
+        if step.args.len() != cap.inputs.len() {
+            return Err(IntentError::CompilationFailed {
+                message: format!(
+                    "pipeline '{}' step '{}' expects {} arguments, got {}",
+                    pipe.name,
+                    cap.name,
+                    cap.inputs.len(),
+                    step.args.len()
+                ),
+            });
+        }
+        if i == 0 {
+            for (param, arg) in cap.inputs.iter().zip(&step.args) {
+                if let Some(previous) = bindings.insert(arg, &param.ty) {
+                    if previous != &param.ty {
+                        return Err(IntentError::CompilationFailed {
+                            message: format!("pipeline '{}' binding '{arg}' has conflicting types", pipe.name),
+                        });
+                    }
+                } else {
+                    inputs.push((param.ty.as_str(), arg.as_str()));
+                }
+            }
+        } else {
+            let first = cap.inputs.first().ok_or_else(|| IntentError::CompilationFailed {
+                message: format!(
+                    "pipeline '{}' step '{}' must accept the previous result",
+                    pipe.name, cap.name
+                ),
+            })?;
+            // A template can infer a list output even if the capability omitted it.
+            if let Some(ty) = output.filter(|&ty| ty != first.ty) {
+                return Err(IntentError::CompilationFailed {
+                    message: format!(
+                        "pipeline '{}' step '{}' expects {} but receives {ty}",
+                        pipe.name, cap.name, first.ty
+                    ),
+                });
+            }
+        }
+        output = cap.output.as_deref();
+    }
+    Ok(PipelineSignature {
+        inputs,
+        output: output.unwrap_or("Int"),
+    })
+}
+
+/// Checks cases throughout the program before generation can make its first call.
+fn check_module_calls(program: &IntentProgram, errors: &mut Vec<IntentError>) {
+    for module in &program.modules {
+        let mut capabilities = HashMap::new();
+        for cap in &module.capabilities {
+            if capabilities.insert(cap.name.as_str(), cap).is_some() {
+                tracing::warn!(module = %module.name, capability = %cap.name, "duplicate capability name");
                 errors.push(IntentError::DuplicateName {
                     kind: "capability".to_owned(),
                     name: cap.name.clone(),
                 });
             }
+            check_capability_examples(cap, errors);
+        }
+        for pipe in &module.pipelines {
+            match derive_signature(pipe, |name| capabilities.get(name).copied()) {
+                Ok(sig) => check_examples(&pipe.name, &pipe.examples, &sig.inputs, Some(sig.output), errors),
+                Err(error) => errors.push(error),
+            }
         }
     }
 }
 
-/// Checks that pipeline steps reference defined capabilities.
-fn check_pipeline_references(program: &IntentProgram, errors: &mut Vec<IntentError>) {
-    for m in &program.modules {
-        let cap_names: HashSet<&str> = m.capabilities.iter().map(|c| c.name.as_str()).collect();
+/// Direct model calls must also reject malformed cases.
+pub(crate) fn validate_capability_examples(cap: &Capability) -> Result<(), IntentError> {
+    let mut errors = Vec::new();
+    check_capability_examples(cap, &mut errors);
+    require_valid(errors)
+}
 
-        for pipe in &m.pipelines {
-            for step in &pipe.steps {
-                if !cap_names.contains(step.capability.as_str()) {
-                    tracing::warn!(
-                        pipeline = %pipe.name,
-                        step = %step.capability,
-                        "undefined capability reference in pipeline"
-                    );
-                    errors.push(IntentError::UndefinedCapability {
-                        pipeline: pipe.name.clone(),
-                        capability: step.capability.clone(),
-                    });
+/// Only materialize the borrowed signature when the author supplied examples.
+fn check_capability_examples(cap: &Capability, errors: &mut Vec<IntentError>) {
+    if !cap.examples.is_empty() {
+        let inputs: Vec<_> = cap.inputs.iter().map(|p| (p.ty.as_str(), p.name.as_str())).collect();
+        check_examples(&cap.name, &cap.examples, &inputs, cap.output.as_deref(), errors);
+    }
+}
+
+/// Checks arguments and results in declaration order. Keep the first expected
+/// result for each input so contradictory cases point back to the original.
+fn check_examples(
+    name: &str,
+    examples: &[Example],
+    inputs: &[(&str, &str)],
+    output: Option<&str>,
+    errors: &mut Vec<IntentError>,
+) {
+    let mut seen = HashMap::new();
+    for case in examples {
+        let message = if case.name != name {
+            format!("expected a call to '{name}', found '{}'", case.name)
+        } else if case.args.len() != inputs.len() {
+            format!("expected {} arguments, found {}", inputs.len(), case.args.len())
+        } else if let Some(((ty, binding), _)) = inputs
+            .iter()
+            .zip(&case.args)
+            .find(|((ty, _), arg)| !matches_literal(ty, arg))
+        {
+            format!("argument '{binding}' must be {ty}")
+        } else if let Some(ty) = output {
+            if matches_literal(ty, &case.expected) {
+                let (first, span) = seen.entry(&case.args).or_insert((&case.expected, case.span));
+                if *first == &case.expected {
+                    continue;
                 }
+                format!("result contradicts the case at {span}")
+            } else {
+                format!("expected result must be {ty}")
             }
-        }
+        } else {
+            "declare an output type when providing examples".into()
+        };
+        errors.push(IntentError::InvalidExample {
+            span: case.span,
+            name: name.to_owned(),
+            message,
+        });
+    }
+}
+
+/// Resolve the scalar type even for an empty list, which provides no element to check.
+fn matches_literal(mut ty: &str, value: &Literal) -> bool {
+    let mut depth = 0;
+    while let Some(inner) = ty.strip_prefix("List<").and_then(|rest| rest.strip_suffix('>')) {
+        depth += 1;
+        ty = inner;
+    }
+    matches!(ty, "Int" | "Bool" | "String") && matches_shape(value, ty, depth)
+}
+
+/// Checks every element, including siblings after a nested empty list.
+fn matches_shape(value: &Literal, scalar: &str, depth: usize) -> bool {
+    match value {
+        Literal::Int(_) => depth == 0 && scalar == "Int",
+        Literal::Bool(_) => depth == 0 && scalar == "Bool",
+        Literal::String(_) => depth == 0 && scalar == "String",
+        Literal::List(items) => depth > 0 && items.iter().all(|item| matches_shape(item, scalar, depth - 1)),
     }
 }
 
@@ -297,25 +452,21 @@ fn check_application(app: &Application, errors: &mut Vec<IntentError>) {
 // Type Reference Utilities
 // ---------------------------------------------------------------------------
 
-/// Extracts the base type name from a possibly-generic type string.
-fn extract_base_type(ty: &str) -> &str {
-    ty.split('<').next().unwrap_or(ty)
-}
-
-/// Checks all type components in a possibly-generic type string.
-fn check_all_type_parts(ty: &str, builtin: &HashSet<&str>, user_types: &HashSet<&str>) -> bool {
-    let base = extract_base_type(ty);
-    if !builtin.contains(base) && !user_types.contains(base) {
-        return false;
-    }
-    if let Some(rest) = ty
-        .strip_prefix(base)
-        .and_then(|s| s.strip_prefix('<'))
-        .and_then(|s| s.strip_suffix('>'))
-    {
-        check_all_type_parts(rest, builtin, user_types)
-    } else {
-        true
+/// Walks the single-parameter generic chain without recursion.
+fn check_all_type_parts(mut ty: &str, builtin: &HashSet<&str>, user_types: &HashSet<&str>) -> bool {
+    loop {
+        let base = ty.split('<').next().unwrap_or(ty);
+        if !builtin.contains(base) && !user_types.contains(base) {
+            return false;
+        }
+        let Some(inner) = ty
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('<'))
+            .and_then(|s| s.strip_suffix('>'))
+        else {
+            return base == ty;
+        };
+        ty = inner;
     }
 }
 
@@ -327,6 +478,65 @@ fn check_all_type_parts(ty: &str, builtin: &HashSet<&str>, user_types: &HashSet<
 mod tests {
     use super::*;
     use crate::{lexer::lex, parser::parse};
+
+    #[test]
+    fn examples_report_each_bad_call_and_contradiction() {
+        let src = r#"module m:
+  capability f:
+    input: List<List<Int>> xs, Bool enabled
+    output: String
+    intent: report
+    examples:
+      - f([[], [0]], true) -> "ok"
+      - f([[], [-0]], true) -> "ok"
+      - g([], true) -> "wrong name"
+      - f([]) -> "wrong arity"
+      - f([[], [1, false]], true) -> "wrong element"
+      - f([], "true") -> "wrong scalar"
+      - f([], true) -> 42
+      - f([[], [0]], true) -> "different""#;
+        let errors = validate(&parse_intent(src));
+        assert_eq!(errors.len(), 6, "{errors:?}");
+        for (i, hint) in [
+            "call to 'f'",
+            "2 arguments",
+            "List<List<Int>>",
+            "Bool",
+            "String",
+            "contradicts the case at 7:7",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let text = errors[i].to_string();
+            assert!(
+                text.starts_with(&format!("{}:7:", i + 9)) && text.contains(hint),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn examples_require_a_supported_signature_even_for_empty_lists() {
+        let src = "types:\n  Pair:\n    - Int n\nmodule m:\n  capability f:\n    input: List<Pair> xs\n    output: Int\n    intent: count\n    examples:\n      - f([]) -> 0";
+        let err = validate_for_expansion(&parse_intent(src)).unwrap_err();
+        assert!(err.to_string().contains("List<Pair>"));
+        let missing = src.replace("List<Pair>", "List<Int>").replace("    output: Int\n", "");
+        let err = validate_for_expansion(&parse_intent(&missing)).unwrap_err();
+        assert!(err.to_string().contains("declare an output type"));
+    }
+
+    #[test]
+    fn pipeline_signatures_reject_conflicting_bindings_and_missing_inputs() {
+        let source = "module m:\n  capability pair:\n    input: Int a, Bool b\n    output: Int\n    intent: pair\n  capability zero:\n    output: Int\n    intent: nothing\n  pipeline p:\n    ";
+        for chain in ["pair(x, x)", "pair(x, y) -> zero()"] {
+            let program = parse_intent(&format!("{source}{chain}"));
+            assert!(matches!(
+                validate_for_expansion(&program),
+                Err(IntentError::CompilationFailed { .. })
+            ));
+        }
+    }
 
     #[test]
     fn valid_program() {
@@ -443,13 +653,15 @@ mod tests {
             modules: vec![crate::ast::Module {
                 name: "m".to_owned(),
                 capabilities: vec![
-                    crate::ast::Capability {
+                    Capability {
+                        examples: vec![],
                         name: "f".to_owned(),
                         inputs: vec![],
                         intent: "do something".to_owned(),
                         output: None,
                     },
-                    crate::ast::Capability {
+                    Capability {
+                        examples: vec![],
                         name: "f".to_owned(),
                         inputs: vec![],
                         intent: "do another thing".to_owned(),
@@ -470,13 +682,15 @@ mod tests {
             types: vec![],
             modules: vec![crate::ast::Module {
                 name: "m".to_owned(),
-                capabilities: vec![crate::ast::Capability {
+                capabilities: vec![Capability {
+                    examples: vec![],
                     name: "a".to_owned(),
                     inputs: vec![],
                     intent: "do a".to_owned(),
                     output: None,
                 }],
-                pipelines: vec![crate::ast::Pipeline {
+                pipelines: vec![Pipeline {
+                    examples: vec![],
                     name: "p".to_owned(),
                     steps: vec![crate::ast::PipelineStep {
                         args: vec![],
@@ -505,7 +719,8 @@ mod tests {
             types: vec![],
             modules: vec![crate::ast::Module {
                 name: "m".to_owned(),
-                capabilities: vec![crate::ast::Capability {
+                capabilities: vec![Capability {
+                    examples: vec![],
                     name: "f".to_owned(),
                     inputs: vec![crate::ast::Param {
                         name: "x".to_owned(),
@@ -537,7 +752,8 @@ mod tests {
             types: vec![],
             modules: vec![crate::ast::Module {
                 name: "m".to_owned(),
-                capabilities: vec![crate::ast::Capability {
+                capabilities: vec![Capability {
+                    examples: vec![],
                     name: "f".to_owned(),
                     inputs: vec![],
                     intent: String::new(),
@@ -581,7 +797,8 @@ mod tests {
             }],
             modules: vec![crate::ast::Module {
                 name: "m".to_owned(),
-                capabilities: vec![crate::ast::Capability {
+                capabilities: vec![Capability {
+                    examples: vec![],
                     name: "f".to_owned(),
                     inputs: vec![crate::ast::Param {
                         name: "p".to_owned(),
@@ -604,7 +821,8 @@ mod tests {
             types: vec![],
             modules: vec![crate::ast::Module {
                 name: "m".to_owned(),
-                capabilities: vec![crate::ast::Capability {
+                capabilities: vec![Capability {
+                    examples: vec![],
                     name: "f".to_owned(),
                     inputs: vec![crate::ast::Param {
                         name: "x".to_owned(),

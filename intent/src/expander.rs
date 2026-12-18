@@ -261,39 +261,16 @@ fn expand_application_with_modules(
 fn expand_pipeline(pipe: &Pipeline, capabilities: &[Capability]) -> Result<String, IntentError> {
     tracing::info!(name = %pipe.name, "expanding pipeline");
 
-    let mut input_params = String::new();
-    let mut return_type = "Int";
+    let signature = validator::pipeline_signature(pipe, capabilities)?;
+    let input_params = signature
+        .inputs
+        .iter()
+        .map(|(ty, binding)| format!("{ty} {binding}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let return_type = signature.output;
     let mut body = String::new();
     for (i, step) in pipe.steps.iter().enumerate() {
-        let cap = capabilities
-            .iter()
-            .find(|cap| cap.name == step.capability)
-            .ok_or_else(|| IntentError::UndefinedCapability {
-                pipeline: pipe.name.clone(),
-                capability: step.capability.clone(),
-            })?;
-        if step.args.len() != cap.inputs.len() {
-            return Err(IntentError::CompilationFailed {
-                message: format!(
-                    "pipeline '{}' step '{}' expects {} arguments, got {}",
-                    pipe.name,
-                    cap.name,
-                    cap.inputs.len(),
-                    step.args.len()
-                ),
-            });
-        }
-        if i == 0 {
-            let mut bindings = HashSet::new();
-            input_params = cap
-                .inputs
-                .iter()
-                .zip(&step.args)
-                .filter(|(_, arg)| bindings.insert(*arg))
-                .map(|(p, arg)| format!("{} {arg}", p.ty))
-                .collect::<Vec<_>>()
-                .join(", ");
-        }
         let call = format!("{}({})", step.capability, step.args.join(", "));
         if let Some(next) = pipe.steps.get(i + 1) {
             let binding = next.args.first().ok_or_else(|| IntentError::CompilationFailed {
@@ -304,7 +281,6 @@ fn expand_pipeline(pipe: &Pipeline, capabilities: &[Capability]) -> Result<Strin
             })?;
             body.push_str(&format!("  value {binding} = {call}\n"));
         } else {
-            return_type = cap.output.as_deref().unwrap_or("Int");
             body.push_str(&format!("  returns {call}\n"));
         }
     }
@@ -410,6 +386,7 @@ mod tests {
             modules: vec![crate::ast::Module {
                 name: "m".to_owned(),
                 capabilities: vec![Capability {
+                    examples: vec![],
                     name: "f".to_owned(),
                     inputs: vec![],
                     intent: String::new(),
@@ -463,6 +440,7 @@ module math:
             modules: vec![crate::ast::Module {
                 name: "m".to_owned(),
                 capabilities: vec![Capability {
+                    examples: vec![],
                     name: "factorial".to_owned(),
                     inputs: vec![crate::ast::Param {
                         name: "n".to_owned(),

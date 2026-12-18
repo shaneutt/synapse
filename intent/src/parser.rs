@@ -2,8 +2,9 @@ use std::mem::discriminant;
 
 use crate::{
     ast::{
-        Application, ArgsDef, Capability, CapabilityDef, CapabilityKind, EnvVar, Field, FlagDef, IntentProgram, Module,
-        Param, Pipeline, PipelineStep, PositionalDef, Property, RustCrateSpec, StructuredIntent, TypeDef,
+        Application, ArgsDef, Capability, CapabilityDef, CapabilityKind, EnvVar, Example, Field, FlagDef,
+        IntentProgram, Literal, Module, Param, Pipeline, PipelineStep, PositionalDef, Property, RustCrateSpec,
+        StructuredIntent, TypeDef,
     },
     error::IntentError,
     token::{Token, TokenKind},
@@ -604,6 +605,7 @@ impl<'t> Parser<'t> {
         let mut inputs = Vec::new();
         let mut output = None;
         let mut intent = String::new();
+        let mut examples = Vec::new();
 
         while !self.at(&TokenKind::Dedent) && !self.at_eof() {
             self.skip_newlines();
@@ -630,14 +632,18 @@ impl<'t> Parser<'t> {
                     intent = self.expect_free_text()?;
                     self.expect(&TokenKind::Newline)?;
                 },
+                _ if self.at_examples() && examples.is_empty() => {
+                    examples = self.parse_examples()?;
+                },
                 _ => {
-                    return Err(self.unexpected("'input', 'output', or 'intent'"));
+                    return Err(self.unexpected("'input', 'output', 'intent', or a single 'examples' block"));
                 },
             }
         }
 
         self.expect(&TokenKind::Dedent)?;
         Ok(Capability {
+            examples,
             name,
             inputs,
             intent,
@@ -675,9 +681,14 @@ impl<'t> Parser<'t> {
         self.expect(&TokenKind::Indent)?;
 
         let steps = self.parse_pipeline_steps()?;
+        let examples = if self.at_examples() {
+            self.parse_examples()?
+        } else {
+            Vec::new()
+        };
 
         self.expect(&TokenKind::Dedent)?;
-        Ok(Pipeline { name, steps })
+        Ok(Pipeline { name, steps, examples })
     }
 
     /// Parses `step_a(x) -> step_b(y) -> ...` on one or more lines.
@@ -690,22 +701,23 @@ impl<'t> Parser<'t> {
                 break;
             }
 
+            if self.at_examples() {
+                if steps.is_empty() {
+                    return Err(self.unexpected("a pipeline step before examples"));
+                }
+                break;
+            }
             let step = self.parse_pipeline_step()?;
             steps.push(step);
 
             if self.at(&TokenKind::Arrow) {
                 self.advance();
                 self.skip_newlines();
-                if !self.at_identifier() {
+                if !self.at_identifier() || self.at_examples() {
                     return Err(self.unexpected("pipeline step after '->'"));
                 }
-            } else if self.at(&TokenKind::Newline) {
-                self.advance();
-                if !self.at(&TokenKind::Dedent) && !self.at_eof() && self.at(&TokenKind::Indent) {
-                    break;
-                }
             } else {
-                break;
+                self.expect(&TokenKind::Newline)?;
             }
         }
 
@@ -733,20 +745,120 @@ impl<'t> Parser<'t> {
     }
 
     // ---------------------------------------------------------------------------
+    // Examples
+    // ---------------------------------------------------------------------------
+
+    /// Leaves the word "examples" available as a function or binding name.
+    fn at_examples(&self) -> bool {
+        matches!(&self.peek().kind, TokenKind::Identifier(name) if name == "examples")
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == TokenKind::Colon)
+    }
+
+    /// Parses one or more indented calls, keeping the marker location for diagnostics.
+    fn parse_examples(&mut self) -> Result<Vec<Example>, IntentError> {
+        self.advance();
+        self.expect(&TokenKind::Colon)?;
+        self.expect(&TokenKind::Newline)?;
+        self.expect(&TokenKind::Indent)?;
+        let mut cases = Vec::new();
+        loop {
+            let span = self.expect(&TokenKind::Dash)?.span;
+            let (name, _) = self.expect_identifier()?;
+            self.expect(&TokenKind::OpenParen)?;
+            let args = self.parse_literals(&TokenKind::CloseParen, 0)?;
+            self.expect(&TokenKind::Arrow)?;
+            let expected = self.parse_literal(0)?;
+            self.expect(&TokenKind::Newline)?;
+            cases.push(Example {
+                name,
+                args,
+                expected,
+                span,
+            });
+            if self.at(&TokenKind::Dedent) {
+                self.advance();
+                return Ok(cases);
+            }
+        }
+    }
+
+    /// Parses arguments or list elements, including empty sequences.
+    fn parse_literals(&mut self, end: &TokenKind, depth: usize) -> Result<Vec<Literal>, IntentError> {
+        let mut values = Vec::new();
+        if !self.at(end) {
+            loop {
+                values.push(self.parse_literal(depth)?);
+                if !self.at(&TokenKind::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+        }
+        self.expect(end)?;
+        Ok(values)
+    }
+
+    /// Bounds list nesting before recursing and parses signed integers as a unit.
+    fn parse_literal(&mut self, depth: usize) -> Result<Literal, IntentError> {
+        if self.at(&TokenKind::OpenBracket) {
+            if depth >= 64 {
+                return Err(self.unexpected("at most 64 nested lists"));
+            }
+            self.advance();
+            return self
+                .parse_literals(&TokenKind::CloseBracket, depth + 1)
+                .map(Literal::List);
+        }
+        let negative = self.at(&TokenKind::Dash);
+        if negative {
+            self.advance();
+        }
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::StringLiteral(text) if !negative => return Ok(Literal::String(text)),
+            TokenKind::Identifier(mut text) => {
+                if negative {
+                    text.insert(0, '-');
+                }
+                if let Ok(n) = text.parse::<i64>() {
+                    return Ok(Literal::Int(n));
+                }
+                if let Ok(b) = text.parse::<bool>() {
+                    return Ok(Literal::Bool(b));
+                }
+            },
+            _ => {},
+        }
+        Err(IntentError::Unexpected {
+            line: tok.span.line,
+            column: tok.span.column,
+            expected: "an Int, Bool, quoted String or list literal".into(),
+            found: "invalid example literal".into(),
+        })
+    }
+
+    // ---------------------------------------------------------------------------
     // Type References
     // ---------------------------------------------------------------------------
 
     /// Parses a type reference like `Int`, `String`, or `List<Int>`.
     fn parse_type_ref(&mut self) -> Result<String, IntentError> {
-        let (name, _) = self.expect_identifier()?;
-        if self.at(&TokenKind::LessThan) {
+        let (mut name, _) = self.expect_identifier()?;
+        let mut nesting = 0;
+        while self.at(&TokenKind::LessThan) {
             self.advance();
-            let inner = self.parse_type_ref()?;
-            self.expect(&TokenKind::GreaterThan)?;
-            Ok(format!("{name}<{inner}>"))
-        } else {
-            Ok(name)
+            name.push('<');
+            name.push_str(&self.expect_identifier()?.0);
+            nesting += 1;
         }
+        for _ in 0..nesting {
+            self.expect(&TokenKind::GreaterThan)?;
+            name.push('>');
+        }
+        Ok(name)
     }
 
     // ---------------------------------------------------------------------------
@@ -881,6 +993,78 @@ impl<'t> Parser<'t> {
 mod tests {
     use super::*;
     use crate::lexer::lex;
+
+    #[test]
+    fn examples_round_trip_quoted_scalars_and_nested_lists() {
+        let src = r#"module m:
+  capability examples:
+    input: List<List<String>> groups, Bool enabled, Int n
+    output: String
+    intent: describe
+    examples:
+      - examples([[], ["true", "1", "café\n\"\\\t\r\0"]], false, -9223372036854775808) -> "ok"
+  pipeline run:
+    examples(xs, enabled, n)
+    examples:
+      - run([], true, 9223372036854775807) -> "empty""#;
+        let program = parse_ok(src);
+        crate::validator::validate_for_expansion(&program).unwrap();
+        let module = &program.modules[0];
+        let case = &module.capabilities[0].examples[0];
+        assert_eq!(case.span, crate::token::Span { line: 7, column: 7 });
+        assert_eq!(case.args[2], Literal::Int(i64::MIN));
+        let Literal::List(groups) = &case.args[0] else {
+            panic!("expected a list")
+        };
+        assert_eq!(
+            groups[1],
+            Literal::List(vec![
+                Literal::String("true".into()),
+                Literal::String("1".into()),
+                Literal::String("café\n\"\\\t\r\0".into())
+            ])
+        );
+        assert_eq!(
+            case.to_string(),
+            src.lines().nth(6).unwrap().trim_start_matches([' ', '-'])
+        );
+        assert_eq!(module.pipelines[0].examples[0].args[2], Literal::Int(i64::MAX));
+    }
+
+    #[test]
+    fn malformed_examples_stop_at_the_invalid_line() {
+        for case in [
+            "f()",
+            "f(1,) -> 2",
+            "f([1,]) -> 2",
+            "f([1) -> 2",
+            "f(9223372036854775808) -> 1",
+            "f(-9223372036854775809) -> 1",
+            "f(1.2) -> false",
+            "f(name) -> 1",
+            "f(other()) -> 1",
+            r#"f("\q") -> 2"#,
+            r#"f("unfinished) -> 1"#,
+            "f(1) -> 1 + 1",
+            "f(0) ->",
+            &format!("f({}) -> 1", "[".repeat(10_000)),
+        ] {
+            let src = format!("module m:\n  capability f:\n    examples:\n      - {case}");
+            let err = lex(&src).and_then(|tokens| parse(&tokens)).unwrap_err();
+            assert!(err.to_string().starts_with("4:"), "{case}: {err}");
+        }
+        let nested = "List<".repeat(10_000);
+        parse_err(&format!("module m:\n  capability f:\n    input: {nested}Int xs"));
+        for invalid in [
+            "pipeline p:\n    examples:\n      - p() -> 1",
+            "pipeline p:\n    f(x) ->\n    examples:\n      - p(1) -> 1",
+            "pipeline p:\n    f(x) examples:\n      - p(1) -> 1",
+            "capability f:\n    examples:\n    intent: identity",
+            "capability f:\n    examples:\n      - f() -> 0\n    examples:\n      - f() -> 1",
+        ] {
+            parse_err(&format!("module m:\n  {invalid}"));
+        }
+    }
 
     #[test]
     fn signed_flag_and_environment_defaults() {

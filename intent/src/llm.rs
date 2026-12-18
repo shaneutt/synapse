@@ -56,6 +56,7 @@ pub struct ExpandedApplication {
 /// [`Capability`]: crate::ast::Capability
 /// [`IntentError`]: crate::error::IntentError
 pub fn expand_with_claude(cap: &Capability) -> Result<String, IntentError> {
+    validator::validate_capability_examples(cap)?;
     Ok(generate_capability(cap)?.0)
 }
 

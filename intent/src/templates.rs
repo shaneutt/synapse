@@ -12,6 +12,7 @@ use crate::ast::Capability;
 /// # use intent::ast::*;
 /// # use intent::templates::expand_capability;
 /// let cap = Capability {
+///     examples: vec![],
 ///     name: "factorial".to_owned(),
 ///     inputs: vec![Param {
 ///         name: "n".to_owned(),
@@ -511,6 +512,7 @@ mod tests {
     /// Builds a capability for testing.
     fn make_cap(name: &str, inputs: Vec<(&str, &str)>, output: &str, intent: &str) -> Capability {
         Capability {
+            examples: vec![],
             name: name.to_owned(),
             inputs: inputs
                 .into_iter()

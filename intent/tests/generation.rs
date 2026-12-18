@@ -186,6 +186,16 @@ application demo:
         assert!(intent::llm::expand_application(&invalid.applications[0], &apis).is_err());
         assert!(!std::path::Path::new("count").exists());
     }
+    let invalid = program(
+        "module m:\n  capability first:\n    output: Int\n    intent: give me a number\n  capability later:\n    output: Int\n    intent: another number\n    examples:\n      - later() -> true",
+    );
+    for error in [
+        expand_checked(&invalid, true, &apis).unwrap_err(),
+        intent::llm::expand_with_claude(&invalid.modules[0].capabilities[1]).unwrap_err(),
+    ] {
+        assert!(matches!(error, IntentError::InvalidExample { .. }), "{error}");
+    }
+    assert!(!std::path::Path::new("count").exists());
     let (generated, typed) = expand_checked(&app, true, &apis).unwrap();
     let module = cortex::compile_check_with_modules(&generated.modules["calculator"], &apis).unwrap();
     apis.insert(
@@ -223,6 +233,13 @@ application demo:
         expand_checked(&program(mixed), true, &ModuleMap::new()),
         Err(IntentError::CompilationFailed { .. })
     ));
+    assert_eq!(fs::read_to_string("count").unwrap().trim(), "8");
+    let inferred = "module m:\n  capability even:\n    input: Int n\n    output: Bool\n    intent: determine whether n is even\n  capability rev:\n    input: List<Int> xs\n    intent: reverse list\n  pipeline p:\n    rev(xs) -> even(result)";
+    assert!(matches!(
+        expand_checked(&program(inferred), true, &ModuleMap::new()),
+        Err(IntentError::CompilationFailed { .. })
+    ));
+    assert_eq!(fs::read_to_string("count").unwrap().trim(), "9");
     let conflict = module.replace("answer", "broken");
     assert!(matches!(
         expand_checked(&program(&conflict), true, &ModuleMap::new()),

@@ -122,7 +122,7 @@ impl<'src> Lexer<'src> {
                 break;
             }
 
-            tokens.push(self.lex_token()?);
+            tokens.push(self.lex_token(line)?);
         }
 
         tokens.push(Token {
@@ -168,12 +168,18 @@ impl<'src> Lexer<'src> {
     // ---------------------------------------------------------------------------
 
     /// Dispatches to the appropriate sub-lexer for the next token.
-    fn lex_token(&mut self) -> Result<Token, IntentError> {
+    fn lex_token(&mut self, line: &[Token]) -> Result<Token, IntentError> {
         match self.peek().unwrap() {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => Ok(self.lex_word()),
             b'0'..=b'9' => Ok(self.lex_number()),
             b'.' => Ok(self.lex_path()),
-            b'"' => self.lex_quoted_string(),
+            b'"' => {
+                // Only calls need to distinguish quoted examples from numeric and boolean literals.
+                let example = matches!(line, [dash, _, open, ..] if dash.kind == TokenKind::Dash && open.kind == TokenKind::OpenParen);
+                self.lex_quoted_string(example)
+            },
+            b'[' => Ok(self.single_char(TokenKind::OpenBracket)),
+            b']' => Ok(self.single_char(TokenKind::CloseBracket)),
             b':' => Ok(self.single_char(TokenKind::Colon)),
             b',' => Ok(self.single_char(TokenKind::Comma)),
             b'(' => Ok(self.single_char(TokenKind::OpenParen)),
@@ -310,23 +316,52 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    /// Lexes a `"quoted"` string literal as an [`Identifier`] token (without quotes).
-    ///
-    /// [`Identifier`]: TokenKind::Identifier
-    fn lex_quoted_string(&mut self) -> Result<Token, IntentError> {
+    /// Decodes escapes in examples while keeping quoted paths and defaults verbatim.
+    fn lex_quoted_string(&mut self, example: bool) -> Result<Token, IntentError> {
         let span = self.span();
         self.advance();
-        let start = self.pos;
+        let mut start = self.pos;
+        let mut value = String::new();
         while !self.is_at_end() && !self.at_newline() {
-            if self.peek() == Some(b'"') {
-                let value = self.source[start..self.pos].to_owned();
-                self.advance();
-                return Ok(Token {
-                    kind: TokenKind::Identifier(value),
-                    span,
-                });
+            match self.peek() {
+                Some(b'"') => {
+                    value.push_str(&self.source[start..self.pos]);
+                    self.advance();
+                    let kind = if example {
+                        TokenKind::StringLiteral(value)
+                    } else {
+                        TokenKind::Identifier(value)
+                    };
+                    return Ok(Token { kind, span });
+                },
+                Some(b'\\') if example => {
+                    value.push_str(&self.source[start..self.pos]);
+                    self.advance();
+                    let ch = match self.peek() {
+                        Some(b'n') => '\n',
+                        Some(b't') => '\t',
+                        Some(b'r') => '\r',
+                        Some(b'0') => '\0',
+                        Some(b'"') => '"',
+                        Some(b'\\') => '\\',
+                        Some(b'\n' | b'\r') | None => break,
+                        _ => {
+                            return Err(IntentError::Unexpected {
+                                line: self.line,
+                                column: self.column,
+                                expected: "a string escape".into(),
+                                found: "unknown escape".into(),
+                            });
+                        },
+                    };
+                    value.push(ch);
+                    self.advance();
+                    start = self.pos;
+                },
+                _ => {
+                    self.advance();
+                },
             }
-            self.advance();
         }
         Err(IntentError::UnterminatedString {
             line: span.line,

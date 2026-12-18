@@ -59,6 +59,17 @@ pub enum IntentError {
         found: String,
     },
 
+    /// A literal case is incompatible with its declaration or an earlier case.
+    #[error("{span}: invalid example for '{name}': {message}")]
+    InvalidExample {
+        /// Position of the list marker in the source.
+        span: crate::token::Span,
+        /// Enclosing capability or pipeline.
+        name: String,
+        /// Explanation of the mismatch.
+        message: String,
+    },
+
     /// A name was declared more than once in the same scope.
     #[error("duplicate {kind} name '{name}'")]
     DuplicateName {

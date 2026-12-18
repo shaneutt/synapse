@@ -231,6 +231,55 @@ named `x` and `y`. Each arrow must be followed by a call
 whose first argument names the previous result. Every call
 must match the capability's declared argument count and types.
 
+## Typed examples
+
+A capability or pipeline can include one `examples:` block.
+Put pipeline examples after the final step.
+
+```yaml
+module selection:
+  capability keep:
+    input: List<Int> xs
+    output: List<Int>
+    intent: filter positive integers
+    examples:
+      - keep([-2, 0, 3, 3]) -> [3, 3]
+      - keep([]) -> []
+
+  capability count:
+    input: List<Int> xs
+    output: Int
+    intent: count elements
+
+  pipeline count_positive:
+    keep(xs) -> count(filtered)
+    examples:
+      - count_positive([-2, 0, 3, 3]) -> 2
+```
+
+Each line names the enclosing declaration, supplies literal arguments
+in parameter order and gives the expected result after `->`.
+Use signed 64-bit integers, `true` or `false`, double-quoted strings
+or lists nested up to 64 levels. Example strings support `\"`, `\\`,
+`\n`, `\r`, `\t` and `\0`. Quotes matter. For instance, `"true"`
+is a string. Empty lists get their element type from the signature.
+
+Declare `output:` on a capability with examples. A pipeline takes
+the distinct argument names of the first call in order of appearance.
+For instance, `gcd(x, x)` takes one argument. The last capability
+determines the return type, which defaults to `Int` when omitted.
+
+Before generation, Intent checks each call's name, argument count,
+argument types and result type. The same inputs cannot have two
+different expected results. Diagnostics identify the line and column
+of the invalid example. Static checks do not execute examples.
+Application `properties:` remain prose.
+
+Rust callers constructing `intent::ast::Capability` or
+`intent::ast::Pipeline` directly should add `examples: vec![]`
+to existing struct literals. Each `Example` records `name`, `args`,
+`expected` and a one-based source `span`.
+
 ## Expansion
 
 ```console

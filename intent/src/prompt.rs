@@ -450,6 +450,7 @@ mod tests {
     #[test]
     fn generated_capabilities_and_modules_allow_leading_imports() {
         let cap = Capability {
+            examples: vec![],
             name: "hello".to_owned(),
             inputs: vec![],
             output: Some("Int".to_owned()),
