@@ -272,8 +272,9 @@ determines the return type, which defaults to `Int` when omitted.
 Before generation, Intent checks each call's name, argument count,
 argument types and result type. The same inputs cannot have two
 different expected results. Diagnostics identify the line and column
-of the invalid example. Static checks do not execute examples.
-Application `properties:` remain prose.
+of the invalid example. Use [`axon test`](cli.md#axon-test---no-llm)
+to run examples against the compiled code. Static checks do not execute
+examples. Application `properties:` remain prose.
 
 Rust callers constructing `intent::ast::Capability` or
 `intent::ast::Pipeline` directly should add `examples: vec![]`

@@ -10,7 +10,9 @@ use cortex::{
     emitter::{AppEnvVar, AppFlag, AppMeta, AppPositional, CrateSpec},
     typed_ast::TypedProgram,
 };
-use intent::ast::{Application, CapabilityKind};
+use intent::ast::{Application, CapabilityKind, Example};
+
+mod examples;
 
 use crate::{
     cache::{self, CacheManifest},
@@ -131,6 +133,7 @@ pub fn build(dir: &Path, config: &ProjectConfig, use_llm: bool, force: bool) -> 
         modules,
         mut typed,
         mut manifest,
+        ..
     } = prepare(dir, config, use_llm)?;
     create_target_dirs(dir)?;
     let stem = entry_stem(config);
@@ -159,21 +162,27 @@ pub fn build(dir: &Path, config: &ProjectConfig, use_llm: bool, force: bool) -> 
     if manifest.uses_cargo {
         compile_with_cargo(dir, &config.project.name, entry.rust_crates, &pending)?;
     } else {
-        let status = Command::new("rustc")
-            .args(cortex::NATIVE_RUSTC_ARGS)
-            .arg(path)
-            .arg("-o")
-            .arg(&pending.0)
-            .status()?;
-        if !status.success() {
-            return Err("rustc compilation failed".into());
-        }
+        compile_native(&path, &pending.0)?;
     }
     manifest.output.rust = cache::hash_string(&rust);
     manifest.output.binary = pending.publish(&output)?;
     manifest.output.binary_path = output.to_string_lossy().into_owned();
     cache::save_manifest(dir, &manifest)?;
     eprintln!("  built: target/bin/{}", config.project.name);
+    Ok(())
+}
+
+/// Both project and example binaries use the same native compiler settings.
+fn compile_native(path: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let status = Command::new("rustc")
+        .args(cortex::NATIVE_RUSTC_ARGS)
+        .arg(path)
+        .arg("-o")
+        .arg(output)
+        .status()?;
+    if !status.success() {
+        return Err("rustc compilation failed".into());
+    }
     Ok(())
 }
 
@@ -358,8 +367,47 @@ pub fn check_only(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<(
     Ok(())
 }
 
+/// Run the project's typed Intent examples, returning the number passed.
+///
+/// A temporary executable calls each capability or pipeline directly.
+/// Example runs leave the project executable and build manifest untouched.
+///
+/// ```
+/// # use axon::{build::test, project::{load_config, scaffold}};
+/// # let tmp = tempfile::tempdir()?;
+/// let root = tmp.path().join("demo");
+/// scaffold(&root)?;
+/// let mut config = load_config(&root)?;
+/// config.build.entry = "src/math.intent".into();
+/// let source = "module math:\n  capability fact:\n    input: Int n\n    output: Int\n    intent: factorial\n    examples:\n      - fact(3) -> 6";
+/// std::fs::write(root.join(&config.build.entry), source)?;
+/// assert_eq!(test(&root, &config, false)?, 1);
+/// assert!(!root.join("target").exists());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an error for absent examples, failed preparation or compilation,
+/// a mismatched result, an abnormal exit or a timeout.
+pub fn test(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<usize, Box<dyn std::error::Error>> {
+    let prepared = prepare_for(dir, config, use_llm, Purpose::Test)?;
+    examples::run(&config.build.entry, &prepared.typed, &prepared.cases)
+}
+
+/// Tests need visible cases from the same source snapshot as the expansion.
+#[derive(Clone, Copy)]
+enum Purpose {
+    /// Check or build, regardless of example coverage.
+    Compile,
+    /// Require cases before asking a model for code.
+    Test,
+}
+
 /// Checked sources and their input digests travel together until compilation succeeds.
 struct Prepared {
+    /// Checked examples selected for execution.
+    cases: Vec<Example>,
     /// Source text and application wrapper settings.
     entry: ResolvedEntry,
     /// Implementations reachable from this entry.
@@ -370,18 +418,32 @@ struct Prepared {
     manifest: CacheManifest,
 }
 
-/// Resolve dependencies and type-check once, identically for check and build.
+/// Static checks and builds accept projects without examples.
 fn prepare(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<Prepared, Box<dyn std::error::Error>> {
+    prepare_for(dir, config, use_llm, Purpose::Compile)
+}
+
+/// Resolve dependencies and type-check the same snapshot for every command.
+fn prepare_for(
+    dir: &Path,
+    config: &ProjectConfig,
+    use_llm: bool,
+    purpose: Purpose,
+) -> Result<Prepared, Box<dyn std::error::Error>> {
     let entry = &config.build.entry;
     let path = dir.join(entry);
     let source = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut manifest = CacheManifest::new(config, &source, use_llm);
     let mut modules = Modules::default();
     if !entry.ends_with(".intent") {
+        if matches!(purpose, Purpose::Test) {
+            return Err(format!("{entry}: no examples found, select an .intent entry").into());
+        }
         let program = cortex::parser::parse(&cortex::lexer::lex(&source)?)?;
         modules.imports(dir, Path::new(entry), &program, &mut manifest)?;
         let typed = cortex::checker::check_with_modules(&program, &modules.apis)?;
         return Ok(Prepared {
+            cases: Vec::new(),
             entry: ResolvedEntry {
                 synapse_source: source,
                 app_meta: None,
@@ -397,6 +459,14 @@ fn prepare(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<Prepared
 
     let program = parse_intent(&source, use_llm)?;
     let application = program.applications.first();
+    if matches!(purpose, Purpose::Test) {
+        if application.is_some() {
+            return Err(format!("{entry}: no runnable module examples in an application entry").into());
+        }
+        if !examples::has_cases(&program.modules) {
+            return Err(format!("{entry}: no examples found on capabilities or pipelines").into());
+        }
+    }
     let caps = application.map_or(&[][..], |app| app.capabilities.as_slice());
     modules.capabilities(dir, caps, &mut manifest)?;
     let rust_crates = extract_rust_crate_specs(caps);
@@ -429,6 +499,10 @@ fn prepare(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<Prepared
     };
     let app_meta = application.map(to_app_meta);
     Ok(Prepared {
+        cases: match purpose {
+            Purpose::Compile => Vec::new(),
+            Purpose::Test => examples::collect(program.modules),
+        },
         entry: ResolvedEntry {
             synapse_source: expanded.main_synapse,
             app_meta,

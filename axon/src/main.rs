@@ -37,6 +37,12 @@ enum Cmd {
         #[arg(long)]
         no_llm: bool,
     },
+    /// Compile and run the entry's Intent examples.
+    Test {
+        /// Disable LLM fallback for intent expansion.
+        #[arg(long)]
+        no_llm: bool,
+    },
     /// Expand a `.intent` file to `.synapse` source.
     Expand {
         /// Path to the `.intent` file.
@@ -94,6 +100,14 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             let dir = std::env::current_dir()?;
             let config = project::load_config(&dir)?;
             build::check_only(&dir, &config, !no_llm)
+        },
+        Cmd::Test { no_llm } => {
+            let dir = std::env::current_dir()?;
+            let config = project::load_config(&dir)?;
+            let count = build::test(&dir, &config, !no_llm)?;
+            let suffix = if count == 1 { "" } else { "s" };
+            eprintln!("{count} example{suffix} passed");
+            Ok(())
         },
         Cmd::Expand { file, no_llm } => {
             let synapse = build::expand_intent_file(&file, !no_llm)?;

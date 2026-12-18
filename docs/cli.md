@@ -118,6 +118,33 @@ when an earlier model expansion is cached.
 axon check
 ```
 
+### `axon test [--no-llm]`
+
+Run the [typed examples](intent.md#typed-examples) in a project's
+`.intent` module entry. Axon checks the expansion as it does for
+`axon check`, then compiles a temporary executable. It calls each
+capability or pipeline directly, so the module can omit `main`.
+The normal project executable and build manifest stay untouched.
+
+Each case runs in its own process with a five-second timeout.
+Axon compares typed return values, including order and duplicates
+in lists. Printed output does not affect the comparison. A mismatch
+reports the source location, call, expected result and actual result.
+Crashes, timeouts, mismatches and missing examples all return a
+nonzero status. Only run projects you trust.
+
+For an offline example, use
+[`list_processing.intent`](../examples/intent/modules/list_processing.intent)
+as the build entry in `synapse.toml` and run
+
+```console
+axon test --no-llm
+```
+
+The example checks two calls to `keep_positive` and two calls to
+`double_then_count`. Omit `--no-llm` to allow model fallback.
+Both modes can reuse a matching cached expansion.
+
 ### `axon run [--no-llm] [--force] [--] [args...]`
 
 Build and run the project in one step. Equivalent to

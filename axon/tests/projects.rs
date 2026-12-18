@@ -131,6 +131,185 @@ function main(Int mode) -> List<Int>
 }
 
 #[test]
+fn templates_and_pipelines_run_without_main_in_one_temporary_binary() -> std::io::Result<()> {
+    let project = Project::new("src/lists.intent");
+    let source = include_str!("../../examples/intent/modules/list_processing.intent");
+    project.write("src/lists.intent", source);
+    project.script(
+        "rustc",
+        "#!/bin/sh\necho compile >> rustc.log\nPATH=\"$PROJECT_TEST_ORIGINAL_PATH\" exec rustc \"$@\"\n",
+    );
+    let passed = project.axon(&["test", "--no-llm"]);
+    assert!(passed.status.success(), "{passed:?}");
+    assert!(String::from_utf8_lossy(&passed.stderr).contains("4 examples passed"));
+    assert_eq!(fs::read_to_string(project.0.path().join("rustc.log"))?, "compile\n");
+    assert!(!project.exists("target"));
+    assert!(!project.exists(".synapse-cache/manifest.toml"));
+
+    project.write("src/lists.intent", &source.replace("-> 3", "-> 4"));
+    project.succeeds(&["check", "--no-llm"], b"");
+    let failed = project.axon(&["test", "--no-llm"]);
+    assert!(!failed.status.success());
+    let errors = String::from_utf8_lossy(&failed.stderr);
+    assert!(errors.contains("double_then_count([3, -2, 0]) -> 4"), "{errors}");
+    assert!(errors.contains("actual 3"), "{errors}");
+    assert!(!project.exists("target"));
+    assert!(!project.exists("claude.log"));
+    Ok(())
+}
+
+#[test]
+fn checked_model_output_can_fail_examples_and_correct_output_passes() -> std::io::Result<()> {
+    let source = "module selection:
+  capability keep:
+    input: List<Int> xs
+    output: List<Int>
+    intent: filter negative integers
+    examples:
+      - keep([-2, 0, 3]) -> [-2]
+      - keep([]) -> []";
+    let implementation = "function keep(List<Int> xs) -> List<Int>
+  returns match xs
+    when Nil -> Nil
+    when Cons(x, rest) -> match x < 0
+      when true -> Cons(x, keep(rest))
+      otherwise -> keep(rest)";
+    let wrong = Project::new("src/selection.intent");
+    wrong.write("src/selection.intent", source);
+    wrong.write("main.response", &implementation.replace("x < 0", "x > 0"));
+    wrong.succeeds(&["check"], b"");
+    let failed = wrong.axon(&["test"]);
+    assert!(!failed.status.success());
+    let errors = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        errors.contains("src/selection.intent:7:7: expected keep([-2, 0, 3]) -> [-2]"),
+        "{errors}"
+    );
+    assert!(errors.contains("actual [3]"), "{errors}");
+    assert_eq!(fs::read_to_string(wrong.0.path().join("claude.log"))?, "call\n");
+
+    let correct = Project::new("src/selection.intent");
+    correct.write("src/selection.intent", source);
+    correct.write("main.response", implementation);
+    correct.succeeds(&["test"], b"");
+    assert_eq!(fs::read_to_string(correct.0.path().join("claude.log"))?, "call\n");
+    Ok(())
+}
+
+#[test]
+fn main_and_escaped_names_accept_nested_lists_and_quoted_strings() {
+    let project = Project::new("src/data.intent");
+    let source = r#"module data:
+  capability main:
+    input: Int n
+    output: Int
+    intent: factorial
+    examples:
+      - main(4) -> 24
+  capability reverse:
+    input: List<List<String>> xs
+    output: List<List<String>>
+    intent: reverse list
+    examples:
+      - reverse([[], ["a, b", "café\n\"\\\t\r\0"]]) -> [["a, b", "café\n\"\\\t\r\0"], []]
+      - reverse([[]]) -> [[]]
+      - reverse([]) -> []
+  pipeline type:
+    reverse(items)
+    examples:
+      - type([["a, b"]]) -> [["a, b"]]
+  pipeline synapse_main:
+    reverse(items)
+    examples:
+      - synapse_main([["a"], ["b"]]) -> [["b"], ["a"]]"#;
+    project.write("src/data.intent", source);
+    project.succeeds(&["test", "--no-llm"], b"");
+
+    project.write(
+        "src/data.intent",
+        &source.replace(r#"-> [["a, b"]]"#, r#"-> [["a", "b"]]"#),
+    );
+    let failed = project.axon(&["test", "--no-llm"]);
+    assert!(!failed.status.success());
+    let errors = String::from_utf8_lossy(&failed.stderr);
+    assert!(errors.contains(r#"type([["a, b"]]) -> [["a", "b"]]"#), "{errors}");
+    assert!(errors.contains(r#"actual [["a, b"]]"#), "{errors}");
+    assert!(!project.exists("claude.log"));
+}
+
+#[test]
+fn scalar_examples_compare_results_independently_of_printed_output() {
+    let project = Project::new("src/scalars.intent");
+    project.write(
+        "src/scalars.intent",
+        r#"module data:
+  capability show:
+    input: Int n, Bool enabled, String text
+    output: String
+    intent: return the supplied string
+    examples:
+      - show(-9223372036854775808, true, "hello\n\"world\"") -> "hello\n\"world\"""#,
+    );
+    project.write(
+        "main.response",
+        r#"import builtins
+function show(Int n, Bool enabled, String text) -> String
+  value _ = print("noise")
+  returns text"#,
+    );
+    project.succeeds(&["test"], b"");
+}
+
+#[test]
+fn crashing_examples_fail_without_stopping_later_cases_or_replacing_a_build() -> std::io::Result<()> {
+    let project = Project::new("src/main.intent");
+    project.write(
+        "src/main.intent",
+        &format!(
+            "{}    examples:\n      - main(21) -> 0\n      - main(5) -> 125",
+            math("factorial")
+        ),
+    );
+    project.succeeds(&["run", "--no-llm", "--", "5"], b"120\n");
+    let executable = project.0.path().join("target/bin/demo");
+    let manifest = project.0.path().join(".synapse-cache/manifest.toml");
+    let before = (fs::read(&executable)?, fs::read(&manifest)?);
+
+    let failed = project.axon(&["test", "--no-llm"]);
+    assert!(!failed.status.success());
+    let errors = String::from_utf8_lossy(&failed.stderr);
+    assert!(errors.contains("main(21) -> 0"), "{errors}");
+    assert!(errors.contains("overflow"), "{errors}");
+    assert!(errors.contains("main(5) -> 125"), "{errors}");
+    assert!(errors.contains("actual 120"), "{errors}");
+    assert_eq!((fs::read(executable)?, fs::read(manifest)?), before);
+    Ok(())
+}
+
+#[test]
+fn absent_examples_are_reported_before_generation_or_compilation() {
+    let project = Project::new("src/input.intent");
+    for (entry, source) in [
+        ("src/input.synapse", "function main() -> Int\n  returns 1"),
+        (
+            "src/input.intent",
+            "module demo:\n  capability answer:\n    output: Int\n    intent: say hello",
+        ),
+        ("src/input.intent", "application demo:\n  intent: do something"),
+    ] {
+        project.configure("demo", entry);
+        project.write(entry, source);
+        let failed = project.axon(&["test"]);
+        assert!(!failed.status.success());
+        let errors = String::from_utf8_lossy(&failed.stderr);
+        assert!(errors.contains(entry) && errors.contains("examples"), "{errors}");
+    }
+    assert!(!project.exists("claude.log"));
+    assert!(!project.exists(".synapse-cache"));
+    assert!(!project.exists("target"));
+}
+
+#[test]
 fn check_and_failed_compilation_do_not_certify_an_old_binary() {
     let project = Project::new("src/main.intent");
     project.write("src/main.intent", &math("factorial"));

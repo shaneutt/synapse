@@ -116,6 +116,7 @@ Key commands:
 axon build              # compile the project
 axon run                # build and run
 axon check              # type-check only
+axon test               # run Intent examples
 axon expand file.intent # expand .intent to .synapse
 axon new <name>         # scaffold a new project
 ```

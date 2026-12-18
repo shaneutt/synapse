@@ -179,6 +179,25 @@ pub fn emit(program: &TypedProgram) -> String {
     Emitter::new(program).emit_program(program, Target::Standalone)
 }
 
+/// Emit a Rust crate root for a caller that supplies its own entry point.
+/// The shared prelude and module declarations remain available. Call source
+/// functions using their emitted [names].
+///
+/// ```
+/// # use cortex::{compile_check, emitter::emit_without_main};
+/// let program = compile_check("function main() -> List<Int>\n  returns Nil")?;
+/// let rust = emit_without_main(&program);
+/// assert!(rust.contains("enum List"));
+/// assert!(rust.contains("fn synapse_main()"));
+/// assert!(!rust.contains("fn main()"));
+/// # Ok::<(), cortex::CompileCheckError>(())
+/// ```
+///
+/// [names]: function_name
+pub fn emit_without_main(program: &TypedProgram) -> String {
+    Emitter::new(program).emit_program(program, Target::Embedded)
+}
+
 /// Emits a sibling module that shares the root program's list type.
 ///
 /// Declare all sibling modules at the crate root before compiling.
@@ -345,6 +364,8 @@ enum Target<'a> {
     Standalone,
     /// A program with explicit command-line and environment metadata.
     Application(&'a AppMeta),
+    /// A crate root whose caller supplies the entry point.
+    Embedded,
     /// A sibling of the root module.
     Module,
 }
@@ -519,7 +540,7 @@ impl<'a> Emitter<'a> {
                 }
             },
             Target::Application(app) => self.emit_app_main(app),
-            Target::Module => {},
+            Target::Embedded | Target::Module => {},
         }
         debug_assert!(self.analysis.clones.is_empty());
         self.output
@@ -1373,8 +1394,15 @@ fn binding_name(name: &str) -> Cow<'_, str> {
     }
 }
 
-/// The Rust entry point is a generated wrapper around the source main.
-fn function_name(name: &str) -> Cow<'_, str> {
+/// Return the Rust identifier for a checked Synapse function name.
+///
+/// ```
+/// # use cortex::emitter::function_name;
+/// assert_eq!(function_name("main"), "synapse_main");
+/// assert_ne!(function_name("main"), function_name("synapse_main"));
+/// assert_ne!(function_name("type"), "type");
+/// ```
+pub fn function_name(name: &str) -> Cow<'_, str> {
     if name == "main" {
         Cow::Borrowed("synapse_main")
     } else {
@@ -1454,6 +1482,20 @@ mod tests {
         let builtin = compile("import builtins\nvalue data = http_get(\"unused\")\n");
         assert!(builtin.contains("Ok(output) if output.status.success()"));
         assert!(builtin.contains("_ => String::new()"));
+    }
+
+    #[test]
+    fn embedded_entry_retains_the_prelude_and_escaped_functions() -> Result<(), crate::CompileCheckError> {
+        let source =
+            "function type(List<Int> xs) -> List<Int>\n  returns xs\nfunction main() -> List<Int>\n  returns type(Nil)";
+        let program = crate::compile_check(source)?;
+        let rust = emit_without_main(&program);
+        assert!(rust.contains("enum List"));
+        for name in ["main", "type"] {
+            assert!(rust.contains(&format!("fn {}(", function_name(name))));
+        }
+        assert!(!rust.contains("fn main()"));
+        Ok(())
     }
 
     #[test]
