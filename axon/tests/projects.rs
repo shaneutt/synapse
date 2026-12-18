@@ -378,12 +378,12 @@ fn application_no_llm_rejects_model_expansion_on_cold_and_warm_paths() {
         include_str!("../../examples/intent/applications/app_factorial.intent"),
     );
     project.write("main.response", "function main() -> Int\n  returns 1\n");
-    for command in ["build", "check", "run"] {
+    for command in ["build", "check", "run", "test"] {
         assert!(!project.axon(&[command, "--no-llm"]).status.success());
     }
     assert!(!project.exists("claude.log"));
     project.succeeds(&["run"], b"1\n");
-    for command in ["build", "check", "run"] {
+    for command in ["build", "check", "run", "test"] {
         assert!(!project.axon(&[command, "--no-llm"]).status.success());
     }
     assert_eq!(
@@ -460,4 +460,254 @@ fn optimized_project_keeps_integer_overflow_checks() {
     let overflow = project.axon(&["run", &i64::MAX.to_string()]);
     assert!(!overflow.status.success());
     assert!(String::from_utf8_lossy(&overflow.stderr).contains("overflow"));
+}
+
+#[test]
+fn application_cases_run_the_wrapper_with_local_services_and_compare_all_outputs() -> std::io::Result<()> {
+    let project = Project::new("src/main.intent");
+    project.write(
+        "src/main.intent",
+        "application demo:
+  args:
+    flag: --bonus Int default 5
+    positional: city String
+  environment:
+    - Int offset from PROJECT_TEST_ORIGINAL_PATH default 2
+  capabilities:
+    builtins: import
+    scale: import
+  intent:
+    description: print a report and return the total
+    properties:
+      - uses builtins to look up the city
+      - uses scale to add the bonus and offset",
+    );
+    project.write(
+        "src/scale.synapse",
+        "pub function total(Int x, Int y) -> Int\n  returns x + y",
+    );
+    project.write(
+        "main.response",
+        "import builtins
+import scale
+function main(Int bonus, String city, Int offset) -> Int
+  value _ = print(http_get(city))
+  returns scale.total(bonus, offset)",
+    );
+    project.script("curl", "#!/bin/sh\n[ \"$3\" = 'New York' ] && printf clear\n");
+    project.script(
+        "claude",
+        "#!/bin/sh\nprintf '%s' \"$2\" > prompt\nexec cat main.response\n",
+    );
+    let cases = r#"[[application]]
+args = ["New York", "--bonus", "8"]
+env = { PATH = "bin", PROJECT_TEST_ORIGINAL_PATH = "10", FIXTURE = "case-only" }
+stdout = "clear\n18\n"
+stderr = ""
+status = 0
+
+[[application]]
+args = ["New York"]
+env = { PATH = "bin" }
+stdout = "clear\n7\n"
+stderr = ""
+status = 0
+
+[[application]]
+args = ["--bonus"]
+stdout = ""
+stderr = "missing value for --bonus\n"
+status = 1
+"#;
+    project.write("examples.toml", cases);
+    let passed = project.axon(&["test"]);
+    assert!(passed.status.success(), "{passed:?}");
+    assert!(String::from_utf8_lossy(&passed.stderr).contains("3 examples passed"));
+    assert!(!fs::read_to_string(project.0.path().join("prompt"))?.contains("case-only"));
+    assert!(!project.exists("target"));
+    assert!(!project.exists(".synapse-cache/manifest.toml"));
+
+    project.write(
+        "examples.toml",
+        &cases.replace("missing value for --bonus", "missing required argument: city"),
+    );
+    let wrong = project.axon(&["test"]);
+    assert!(!wrong.status.success());
+    let errors = String::from_utf8_lossy(&wrong.stderr);
+    assert!(errors.contains("application #3: stderr expected"), "{errors}");
+    assert!(errors.contains(r#"actual "missing value for --bonus\n""#), "{errors}");
+    assert!(!errors.contains("expected exit"), "{errors}");
+    assert!(!errors.contains("case-only"), "{errors}");
+
+    project.write(
+        "examples.toml",
+        &cases
+            .replace(r#"clear\n18\n"#, r#"clear\n18"#)
+            .replace("status = 1", "status = 0"),
+    );
+    let wrong = project.axon(&["test"]);
+    assert!(!wrong.status.success());
+    let errors = String::from_utf8_lossy(&wrong.stderr);
+    assert!(errors.contains("application #1: stdout expected"), "{errors}");
+    assert!(errors.contains("application #3: expected exit 0"), "{errors}");
+    assert!(!project.exists("target"));
+    Ok(())
+}
+
+#[test]
+fn invalid_project_cases_fail_before_generation() {
+    let project = Project::new("main.intent");
+    let module = "module demo:\n  capability keep:\n    input: Int n\n    output: Int\n    intent: compute a value";
+    let app = "application demo:\n  intent: do something";
+    let filter = "[[filter]]\nfunction='keep'\npredicate='positive'\nseed=12";
+    let cli = "[[application]]\nstatus=1\nstdout=''\nstderr=''";
+    for (entry, cases) in [
+        (app, filter.to_owned()),
+        (module, cli.to_owned()),
+        (module, filter.to_owned()),
+        (module, filter.replace("keep", "unknown")),
+        (module, filter.replace("positive", "zero")),
+        (app, format!("{cli}\nstder='misspelled'")),
+        (app, format!("{cli}\nenv={{'bad=key'='error'}}")),
+        (app, format!("{cli}\nargs=[\"\\u0000\"]")),
+        (app, "[[application]]\nstatus=0".to_owned()),
+        (app, "unknown=[]".to_owned()),
+    ] {
+        project.write("main.intent", entry);
+        project.write("examples.toml", &cases);
+        let failed = project.axon(&["test"]);
+        assert!(!failed.status.success(), "{cases}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("examples.toml"),
+            "{failed:?}"
+        );
+    }
+    assert!(!project.exists("claude.log"));
+}
+
+#[test]
+fn filter_properties_run_alongside_examples_on_capabilities_and_pipelines() {
+    let project = Project::new("main.intent");
+    project.write(
+        "main.intent",
+        "module demo:
+  capability keep:
+    input: List<Int> xs
+    output: List<Int>
+    intent: filter positive integers
+    examples:
+      - keep([0, 4]) -> [4]
+  pipeline select:
+    keep(xs)",
+    );
+    let filter = "[[filter]]\nfunction='keep'\npredicate='positive'\nseed=0";
+    project.write(
+        "examples.toml",
+        &format!("{filter}\n{}", filter.replace("keep", "select")),
+    );
+    let passed = project.axon(&["test", "--no-llm"]);
+    assert!(passed.status.success(), "{passed:?}");
+    assert!(String::from_utf8_lossy(&passed.stderr).contains("21 examples passed"));
+    assert!(!project.exists("claude.log"));
+}
+
+#[test]
+fn filter_properties_reject_wrong_membership_omission_deduplication_and_reordering() {
+    let source = "module demo:
+  capability keep:
+    input: List<Int> xs
+    output: List<Int>
+    intent: retain strictly negative values";
+    let filter = "[[filter]]\nfunction='keep'\npredicate='negative'\nseed=42";
+    let keep = "function keep(List<Int> xs) -> List<Int>
+  returns match xs
+    when Nil -> Nil
+    when Cons(x, rest) -> match x < 0
+      when true -> Cons(x, keep(rest))
+      otherwise -> keep(rest)";
+    let distinct = "function distinct(List<Int> xs, Int last) -> List<Int>
+  returns match xs
+    when Nil -> Nil
+    when Cons(x, rest) -> match x < 0 && x != last
+      when true -> Cons(x, distinct(rest, x))
+      otherwise -> distinct(rest, last)
+function keep(List<Int> xs) -> List<Int>
+  returns distinct(xs, 0)";
+    let reverse = "function collect(List<Int> xs, List<Int> acc) -> List<Int>
+  returns match xs
+    when Nil -> acc
+    when Cons(x, rest) -> match x < 0
+      when true -> collect(rest, Cons(x, acc))
+      otherwise -> collect(rest, acc)
+function keep(List<Int> xs) -> List<Int>
+  returns collect(xs, Nil)";
+    let good = Project::new("main.intent");
+    good.write("main.intent", source);
+    good.write("main.response", keep);
+    good.write("examples.toml", filter);
+    good.succeeds(&["test"], b"");
+
+    for (implementation, reason) in [
+        (
+            keep.replace("x < 0", "x > 0"),
+            "actual [3, 3, 7] contains a value outside the predicate",
+        ),
+        (
+            keep.replace("Cons(x, keep(rest))", "keep(rest)"),
+            "actual [], expected all matches in order",
+        ),
+        (distinct.to_owned(), "actual [-2, -1], expected all matches in order"),
+        (reverse.to_owned(), "actual [-1, -2, -2], expected all matches in order"),
+    ] {
+        let project = Project::new("main.intent");
+        project.write("main.intent", source);
+        project.write("main.response", &implementation);
+        project.write("examples.toml", filter);
+        project.succeeds(&["check"], b"");
+        let failed = project.axon(&["test"]);
+        assert!(!failed.status.success(), "{implementation}");
+        let errors = String::from_utf8_lossy(&failed.stderr);
+        assert!(errors.contains("seed 42: keep([3, -2, 0, 3, -2, 7, -1])"), "{errors}");
+        assert!(errors.contains(reason), "{errors}");
+    }
+}
+
+#[test]
+fn application_examples_compile_project_relative_crates_outside_the_build_tree() -> std::io::Result<()> {
+    let project = Project::new("src/main.intent");
+    project.write(
+        "src/main.intent",
+        r#"application demo:
+  capabilities:
+    fixture_dep: import rust crate path "vendor/fixture_dep"
+    service: import
+  intent:
+    description: get the fixture value
+    properties:
+      - uses service to read the value
+      - uses fixture_dep for the offline implementation"#,
+    );
+    project.write(
+        "vendor/fixture_dep/Cargo.toml",
+        "[package]\nname='fixture_dep'\nversion='1.0.0'\nedition='2024'",
+    );
+    project.write("vendor/fixture_dep/src/lib.rs", "pub fn answer() -> i64 { 42 }");
+    project.write("src/service.rs", "pub fn read() -> i64 { fixture_dep::answer() }");
+    project.write(
+        "main.response",
+        "import service\nfunction main() -> Int\n  returns service.read()",
+    );
+    project.write(
+        "examples.toml",
+        "[[application]]\nstdout=\"42\\n\"\nstderr=''\nstatus=0",
+    );
+    project.write("target/bin/demo", "previous build");
+    project.succeeds(&["test"], b"");
+    assert_eq!(
+        fs::read_to_string(project.0.path().join("target/bin/demo"))?,
+        "previous build"
+    );
+    assert!(!project.exists("target/rust"));
+    assert!(!project.exists(".synapse-cache/manifest.toml"));
+    Ok(())
 }

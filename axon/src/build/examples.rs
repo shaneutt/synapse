@@ -6,6 +6,7 @@ use std::{
     fmt::{self, Write as _},
     fs,
     io::{self, Read as _},
+    path::Path,
     process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
@@ -16,6 +17,8 @@ use cortex::{
     typed_ast::{TypedDeclaration, TypedProgram},
 };
 use intent::ast::{Example, Literal, Module};
+
+use super::suite::{Application, Filter, Predicate};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -68,6 +71,31 @@ impl<T: __AxonValue> __AxonValue for List<T> {
 }
 "#;
 
+/// Both properties matter. In particular, every member of an empty list
+/// satisfies the predicate even when the input has matches.
+const FILTER: &str = r#"
+fn __axon_filter(
+    filter: fn(List<i64>) -> List<i64>, input: Vec<i64>, keep: fn(i64) -> bool,
+) -> std::process::ExitCode {
+    let expected = __axon_list(input.iter().copied().filter(|x| keep(*x)).collect());
+    let actual = filter(__axon_list(input));
+    let mut current = &actual;
+    while let List::Cons(head, tail) = current {
+        if !keep(*head) {
+            eprintln!("actual {} contains a value outside the predicate: {head}", actual.show());
+            return std::process::ExitCode::FAILURE;
+        }
+        current = tail;
+    }
+    if actual == expected {
+        std::process::ExitCode::SUCCESS
+    } else {
+        eprintln!("actual {}, expected all matches in order {}", actual.show(), expected.show());
+        std::process::ExitCode::FAILURE
+    }
+}
+"#;
+
 // ---------------------------------------------------------------------------
 // Example selection and execution
 // ---------------------------------------------------------------------------
@@ -94,20 +122,44 @@ pub(super) fn collect(modules: Vec<Module>) -> Vec<Example> {
         .collect()
 }
 
+/// Both kinds of calls use the same per-input timeout and failure reporting.
+enum Call<'suite> {
+    /// User-supplied input and result.
+    Example(&'suite Example),
+    /// Filter specification and concrete generated input.
+    Filter(&'suite Filter, Vec<i64>),
+}
+
 /// Run every case against the same executable, including after a failed case.
-pub(super) fn run(entry: &str, program: &TypedProgram, cases: &[Example]) -> Result<usize, Box<dyn Error>> {
+pub(super) fn run(
+    entry: &str,
+    program: &TypedProgram,
+    cases: &[Example],
+    filters: &[Filter],
+) -> Result<usize, Box<dyn Error>> {
+    let calls: Vec<_> = cases
+        .iter()
+        .map(Call::Example)
+        .chain(
+            filters
+                .iter()
+                .flat_map(|filter| filter.inputs().map(move |input| Call::Filter(filter, input))),
+        )
+        .collect();
     let scratch = tempfile::tempdir()?;
     let source = scratch.path().join("examples.rs");
     let binary = scratch.path().join(format!("examples{}", std::env::consts::EXE_SUFFIX));
     let log = scratch.path().join("stderr");
-    fs::write(&source, harness(program, cases)?)?;
+    fs::write(&source, harness(program, &calls)?)?;
     super::compile_native(&source, &binary)?;
 
     let mut failures = Vec::new();
-    for (index, case) in cases.iter().enumerate() {
+    for (index, call) in calls.iter().enumerate() {
         let mut command = Command::new(&binary);
         command
             .arg(index.to_string())
+            .env_clear()
+            .env("PATH", scratch.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log)?);
@@ -125,10 +177,84 @@ pub(super) fn run(entry: &str, program: &TypedProgram, cases: &[Example]) -> Res
             },
             Err(error) => error.to_string(),
         };
-        failures.push(format!("{entry}:{}: expected {case}, {reason}", case.span));
+        failures.push(match call {
+            Call::Example(case) => format!("{entry}:{}: expected {case}, {reason}", case.span),
+            Call::Filter(filter, input) => format!(
+                "examples.toml: {:?} filter seed {}: {}({input:?}), {reason}",
+                filter.predicate, filter.seed, filter.function
+            ),
+        });
     }
+    result(calls.len(), &failures)
+}
+
+/// Exercise the real CLI in the project directory with only the case environment.
+/// Without an explicit PATH, service clients such as curl must stay unavailable.
+pub(super) fn run_application(
+    dir: &Path,
+    scratch: &Path,
+    binary: &Path,
+    cases: &[Application],
+) -> Result<usize, Box<dyn Error>> {
+    let stdout = scratch.join("stdout");
+    let stderr = scratch.join("stderr");
+    let mut failures = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let mut command = Command::new(binary);
+        command
+            .current_dir(dir)
+            .args(&case.args)
+            .env_clear()
+            .env("PATH", scratch)
+            .envs(&case.env)
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&stdout)?)
+            .stderr(fs::File::create(&stderr)?);
+        let mut differences = Vec::new();
+        match execute(&mut command, CASE_TIMEOUT) {
+            Ok(status) => {
+                if status.code() != Some(i32::from(case.status)) {
+                    differences.push(format!("expected exit {}, actual {status}", case.status));
+                }
+                for (stream, path, expected) in [("stdout", &stdout, &case.stdout), ("stderr", &stderr, &case.stderr)] {
+                    if let Some(diff) = compare(path, stream, expected)? {
+                        differences.push(diff);
+                    }
+                }
+            },
+            Err(error) => differences.push(error.to_string()),
+        }
+        if !differences.is_empty() {
+            failures.push(format!(
+                "examples.toml: application #{}: {}",
+                index + 1,
+                differences.join(", ")
+            ));
+        }
+    }
+    result(cases.len(), &failures)
+}
+
+/// A matching prefix alone cannot pass. Read at most one unexpected byte past
+/// the expected length or the diagnostic budget, whichever is larger.
+fn compare(path: &Path, stream: &str, expected: &str) -> io::Result<Option<String>> {
+    let mut actual = Vec::new();
+    let budget = u64::try_from(expected.len()).unwrap_or(u64::MAX).max(MAX_DIAGNOSTIC);
+    fs::File::open(path)?
+        .take(budget.saturating_add(1))
+        .read_to_end(&mut actual)?;
+    Ok((actual != expected.as_bytes()).then(|| {
+        format!(
+            "{stream} expected {expected:?}, actual {:?}",
+            String::from_utf8_lossy(&actual)
+        )
+    }))
+}
+
+/// Report all mismatches instead of hiding later failures behind the first one.
+fn result(count: usize, failures: &[String]) -> Result<usize, Box<dyn Error>> {
     if failures.is_empty() {
-        Ok(cases.len())
+        Ok(count)
     } else {
         Err(failures.join("\n").into())
     }
@@ -161,7 +287,7 @@ fn execute(command: &mut Command, timeout: Duration) -> io::Result<ExitStatus> {
 
 /// Dispatch by index. The function signature determines the argument types,
 /// and the result constrains the expected value even for nested empty lists.
-fn harness(program: &TypedProgram, cases: &[Example]) -> Result<String, Box<dyn Error>> {
+fn harness(program: &TypedProgram, cases: &[Call]) -> Result<String, Box<dyn Error>> {
     let functions: HashSet<_> = program
         .declarations
         .iter()
@@ -172,27 +298,49 @@ fn harness(program: &TypedProgram, cases: &[Example]) -> Result<String, Box<dyn 
         .collect();
     let mut rust = emitter::emit_without_main(program);
     rust.push_str(CHECK);
-    if cases
-        .iter()
-        .flat_map(|case| case.args.iter().chain([&case.expected]))
-        .any(|value| matches!(value, Literal::List(_)))
-    {
+    if cases.iter().any(|case| match case {
+        Call::Example(example) => example
+            .args
+            .iter()
+            .chain([&example.expected])
+            .any(|value| matches!(value, Literal::List(_))),
+        Call::Filter(..) => true,
+    }) {
         rust.push_str(LISTS);
+    }
+    if cases.iter().any(|case| matches!(case, Call::Filter(..))) {
+        rust.push_str(FILTER);
     }
     rust.push_str("fn main() -> std::process::ExitCode {\n    match std::env::args().nth(1).as_deref() {\n");
     for (index, case) in cases.iter().enumerate() {
-        let function = functions
-            .get(case.name.as_str())
-            .ok_or_else(|| format!("{}: expansion has no function named '{}'", case.span, case.name))?;
-        let name = emitter::function_name(function);
-        write!(rust, "        Some(\"{index}\") => __axon_check({name}(")?;
-        for arg in &case.args {
-            emit_literal(&mut rust, arg)?;
-            rust.push(',');
+        write!(rust, "        Some(\"{index}\") => ")?;
+        match case {
+            Call::Example(case) => {
+                let function = functions
+                    .get(case.name.as_str())
+                    .ok_or_else(|| format!("{}: expansion has no function named '{}'", case.span, case.name))?;
+                let name = emitter::function_name(function);
+                write!(rust, "__axon_check({name}(")?;
+                for arg in &case.args {
+                    emit_literal(&mut rust, arg)?;
+                    rust.push(',');
+                }
+                rust.push_str("), ");
+                emit_literal(&mut rust, &case.expected)?;
+                rust.push_str("),\n");
+            },
+            Call::Filter(filter, input) => {
+                let function = functions
+                    .get(filter.function.as_str())
+                    .ok_or_else(|| format!("examples.toml: expansion has no function named '{}'", filter.function))?;
+                let name = emitter::function_name(function);
+                let operator = match filter.predicate {
+                    Predicate::Positive => ">",
+                    Predicate::Negative => "<",
+                };
+                writeln!(rust, "__axon_filter({name}, vec!{input:?}, |x| x {operator} 0),")?;
+            },
         }
-        rust.push_str("), ");
-        emit_literal(&mut rust, &case.expected)?;
-        rust.push_str("),\n");
     }
     rust.push_str("        _ => std::process::ExitCode::FAILURE,\n    }\n}\n");
     Ok(rust)
@@ -254,8 +402,22 @@ mod tests {
         };
         let program = cortex::compile_check("function other() -> Bool\n  returns false")?;
         assert!(
-            matches!(harness(&program, &[case]), Err(error) if error.to_string().contains("12:7: expansion has no function named 'absent'"))
+            matches!(harness(&program, &[Call::Example(&case)]), Err(error) if error.to_string().contains("12:7: expansion has no function named 'absent'"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stream_checks_reject_invalid_utf8_and_trailing_bytes_beyond_the_diagnostic_limit() -> Result<(), Box<dyn Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let log = temp.path().join("stdout");
+        fs::write(&log, [0xFF])?;
+        assert!(compare(&log, "stdout", "\u{fffd}")?.is_some());
+        let expected = "x".repeat(usize::try_from(MAX_DIAGNOSTIC)?);
+        fs::write(&log, format!("{expected}x"))?;
+        assert!(compare(&log, "stdout", &expected)?.is_some());
+        assert!(compare(&log, "stdout", &format!("{expected}x"))?.is_none());
         Ok(())
     }
 

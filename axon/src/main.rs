@@ -37,7 +37,7 @@ enum Cmd {
         #[arg(long)]
         no_llm: bool,
     },
-    /// Compile and run the entry's Intent examples.
+    /// Run Intent examples, filter properties or application cases.
     Test {
         /// Disable LLM fallback for intent expansion.
         #[arg(long)]

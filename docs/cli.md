@@ -145,6 +145,65 @@ The example checks two calls to `keep_positive` and two calls to
 `double_then_count`. Omit `--no-llm` to allow model fallback.
 Both modes can reuse a matching cached expansion.
 
+#### Filter properties
+
+Put an optional `examples.toml` next to `synapse.toml`. For the module
+above, use the following table to check `keep_positive` alongside
+the four inline examples.
+
+```toml
+[[filter]]
+function = "keep_positive"
+predicate = "positive"
+seed = 42
+```
+
+Each table names a capability or pipeline with one `List<Int>` input
+and a declared `List<Int>` result. Choose `positive` or `negative`
+to select values strictly above or below zero. Each check runs ten
+inputs, including an empty list, a mixed list with duplicates and
+eight samples generated from the nonnegative seed. Every result must
+satisfy the predicate and include all matching elements in order,
+with duplicates intact. Failures print the seed and the exact input.
+Run the same command with the same seed to reproduce a failure.
+
+#### Application cases
+
+For an `.intent` application, use `[[application]]` tables instead.
+For example, a program with a `--port Int` flag might have these cases.
+
+```toml
+[[application]]
+args = ["--port", "9000"]
+env = { HOST = "localhost" }
+stdout = "9000\n"
+stderr = ""
+status = 0
+
+[[application]]
+args = ["--port"]
+stdout = ""
+stderr = "missing value for --port\n"
+status = 1
+```
+
+`axon test` runs the compiled CLI wrapper and resolved modules in
+the project directory. Applications still require model expansion or a
+matching cache entry. `--no-llm` rejects applications. Cargo dependencies
+must already be available offline.
+
+Each case starts without inherited variables, with an isolated `PATH`
+and no standard input. Set `env` explicitly for fixture values. For
+example, use `env = { PATH = "fixtures/bin" }` with a local `curl` fixture
+for `http_get`. Use only trusted projects and fixtures. These processes
+are not sandboxed.
+
+`args` and `env` default to empty. Supply all three expectations.
+Axon compares UTF-8 bytes exactly, including trailing newlines, and
+checks the numeric exit code. Cases in `examples.toml` stay out of
+generation prompts. Use synthetic data because output mismatches
+appear in diagnostics.
+
 ### `axon run [--no-llm] [--force] [--] [args...]`
 
 Build and run the project in one step. Equivalent to

@@ -13,6 +13,7 @@ use cortex::{
 use intent::ast::{Application, CapabilityKind, Example};
 
 mod examples;
+mod suite;
 
 use crate::{
     cache::{self, CacheManifest},
@@ -128,48 +129,63 @@ pub fn build(dir: &Path, config: &ProjectConfig, use_llm: bool, force: bool) -> 
         return Ok(());
     }
 
+    let mut prepared = prepare(dir, config, use_llm)?;
+    let pending = compile_entry(dir, config, &mut prepared, None)?;
+    let output = binary_path(dir, &config.project.name);
+    prepared.manifest.output.binary = pending.publish(&output)?;
+    prepared.manifest.output.binary_path = output.to_string_lossy().into_owned();
+    cache::save_manifest(dir, &prepared.manifest)?;
+    eprintln!("  built: target/bin/{}", config.project.name);
+    Ok(())
+}
+
+/// Compile the same wrapper and resolved module graph for builds and tests.
+/// A scratch directory isolates test artifacts without moving dependency paths.
+fn compile_entry(
+    dir: &Path,
+    config: &ProjectConfig,
+    prepared: &mut Prepared,
+    scratch: Option<&Path>,
+) -> Result<PendingBinary, Box<dyn std::error::Error>> {
     let Prepared {
         entry,
         modules,
-        mut typed,
-        mut manifest,
+        typed,
+        manifest,
         ..
-    } = prepare(dir, config, use_llm)?;
-    create_target_dirs(dir)?;
+    } = prepared;
+    let target = scratch.unwrap_or(dir);
+    create_target_dirs(target)?;
     let stem = entry_stem(config);
-    if config.build.entry.ends_with(".intent") {
+    if scratch.is_none() && config.build.entry.ends_with(".intent") {
         fs::write(
-            dir.join(format!("target/synapse/{stem}.synapse")),
+            target.join(format!("target/synapse/{stem}.synapse")),
             &entry.synapse_source,
         )?;
-        write_generated(dir, &entry.generated_modules)?;
+        write_generated(target, &entry.generated_modules)?;
     }
-    modules.emit(dir, &mut typed)?;
+    modules.emit(target, typed)?;
     let rust = match &entry.app_meta {
-        Some(meta) => cortex::emitter::emit_with_application(&typed, meta),
-        None => cortex::emitter::emit(&typed),
+        Some(meta) => cortex::emitter::emit_with_application(typed, meta),
+        None => cortex::emitter::emit(typed),
     };
     let path = if manifest.uses_cargo || !modules.apis.is_empty() {
-        dir.join("target/rust/src/main.rs")
+        target.join("target/rust/src/main.rs")
     } else {
-        dir.join(format!("target/rust/{stem}.rs"))
+        target.join(format!("target/rust/{stem}.rs"))
     };
     fs::write(&path, &rust)?;
-    eprintln!("  rust -> {}", path.display());
-
-    let output = binary_path(dir, &config.project.name);
-    let pending = PendingBinary::new(dir)?;
+    if scratch.is_none() {
+        eprintln!("  rust -> {}", path.display());
+    }
+    let pending = PendingBinary::new(target)?;
     if manifest.uses_cargo {
-        compile_with_cargo(dir, &config.project.name, entry.rust_crates, &pending)?;
+        compile_with_cargo(dir, &config.project.name, &mut entry.rust_crates, &pending, scratch)?;
     } else {
         compile_native(&path, &pending.0)?;
     }
     manifest.output.rust = cache::hash_string(&rust);
-    manifest.output.binary = pending.publish(&output)?;
-    manifest.output.binary_path = output.to_string_lossy().into_owned();
-    cache::save_manifest(dir, &manifest)?;
-    eprintln!("  built: target/bin/{}", config.project.name);
-    Ok(())
+    Ok(pending)
 }
 
 /// Both project and example binaries use the same native compiler settings.
@@ -254,12 +270,13 @@ fn resolve_crate_paths(dir: &Path, specs: &mut [CrateSpec]) -> Result<(), Box<dy
 fn compile_with_cargo(
     dir: &Path,
     project_name: &str,
-    mut rust_crates: Vec<CrateSpec>,
+    rust_crates: &mut [CrateSpec],
     pending: &PendingBinary,
+    scratch: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    resolve_crate_paths(dir, &mut rust_crates)?;
-    let cargo_dir = dir.join("target/rust");
-    let manifest = cortex::emitter::generate_cargo_toml(project_name, &rust_crates);
+    resolve_crate_paths(dir, rust_crates)?;
+    let cargo_dir = scratch.unwrap_or(dir).join("target/rust");
+    let manifest = cortex::emitter::generate_cargo_toml(project_name, rust_crates);
     fs::write(cargo_dir.join("Cargo.toml"), manifest)?;
 
     // Cargo runs rustc in the package root. A relative path also keeps
@@ -269,7 +286,11 @@ fn compile_with_cargo(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("invalid output path")?;
-    let status = Command::new("cargo")
+    let mut command = Command::new("cargo");
+    if let Some(root) = scratch {
+        command.arg("--offline").env("CARGO_TARGET_DIR", root.join("cargo"));
+    }
+    let status = command
         .args(["rustc", "--release", "--bin", project_name, "--", "--emit"])
         .arg(format!("link=../bin/{filename}"))
         .current_dir(&cargo_dir)
@@ -367,9 +388,11 @@ pub fn check_only(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<(
     Ok(())
 }
 
-/// Run the project's typed Intent examples, returning the number passed.
+/// Run typed examples, filter properties or application cases, returning the number passed.
 ///
-/// A temporary executable calls each capability or pipeline directly.
+/// A temporary executable calls each capability or pipeline directly, or runs
+/// an application with its normal CLI wrapper. Optional project cases live
+/// in `examples.toml`. Application dependencies must be available offline.
 /// Example runs leave the project executable and build manifest untouched.
 ///
 /// ```
@@ -391,8 +414,19 @@ pub fn check_only(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<(
 /// Returns an error for absent examples, failed preparation or compilation,
 /// a mismatched result, an abnormal exit or a timeout.
 pub fn test(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<usize, Box<dyn std::error::Error>> {
-    let prepared = prepare_for(dir, config, use_llm, Purpose::Test)?;
-    examples::run(&config.build.entry, &prepared.typed, &prepared.cases)
+    let mut prepared = prepare_for(dir, config, use_llm, Purpose::Test)?;
+    if prepared.entry.app_meta.is_some() {
+        let scratch = tempfile::tempdir()?;
+        let binary = compile_entry(dir, config, &mut prepared, Some(scratch.path()))?;
+        examples::run_application(dir, scratch.path(), &binary.0, &prepared.suite.application)
+    } else {
+        examples::run(
+            &config.build.entry,
+            &prepared.typed,
+            &prepared.cases,
+            &prepared.suite.filter,
+        )
+    }
 }
 
 /// Tests need visible cases from the same source snapshot as the expansion.
@@ -408,6 +442,8 @@ enum Purpose {
 struct Prepared {
     /// Checked examples selected for execution.
     cases: Vec<Example>,
+    /// Additional project cases kept separate from the model input.
+    suite: suite::Suite,
     /// Source text and application wrapper settings.
     entry: ResolvedEntry,
     /// Implementations reachable from this entry.
@@ -444,6 +480,7 @@ fn prepare_for(
         let typed = cortex::checker::check_with_modules(&program, &modules.apis)?;
         return Ok(Prepared {
             cases: Vec::new(),
+            suite: suite::Suite::default(),
             entry: ResolvedEntry {
                 synapse_source: source,
                 app_meta: None,
@@ -459,14 +496,10 @@ fn prepare_for(
 
     let program = parse_intent(&source, use_llm)?;
     let application = program.applications.first();
-    if matches!(purpose, Purpose::Test) {
-        if application.is_some() {
-            return Err(format!("{entry}: no runnable module examples in an application entry").into());
-        }
-        if !examples::has_cases(&program.modules) {
-            return Err(format!("{entry}: no examples found on capabilities or pipelines").into());
-        }
-    }
+    let suite = match purpose {
+        Purpose::Compile => suite::Suite::default(),
+        Purpose::Test => suite::Suite::load(dir, entry, &program)?,
+    };
     let caps = application.map_or(&[][..], |app| app.capabilities.as_slice());
     modules.capabilities(dir, caps, &mut manifest)?;
     let rust_crates = extract_rust_crate_specs(caps);
@@ -499,6 +532,7 @@ fn prepare_for(
     };
     let app_meta = application.map(to_app_meta);
     Ok(Prepared {
+        suite,
         cases: match purpose {
             Purpose::Compile => Vec::new(),
             Purpose::Test => examples::collect(program.modules),
