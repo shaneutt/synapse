@@ -45,7 +45,8 @@ The intent crate has its own lex/parse pipeline for
 | `validator` | Structural validation (duplicates, missing intents, type refs) |
 | `templates` | 11 built-in code generation templates |
 | `expander` | Orchestrates template + LLM expansion |
-| `llm` | Calls `claude` CLI for novel patterns |
+| `llm` | Checks responses and handles retries |
+| `provider` | Claude CLI, offline fixtures and generation traces |
 | `prompt` | Builds structured prompts for the LLM |
 | `error` | `IntentError` variants |
 

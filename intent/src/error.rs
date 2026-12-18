@@ -134,14 +134,14 @@ pub enum IntentError {
         message: String,
     },
 
-    /// The `claude` CLI could not be found or executed.
+    /// The model provider is unavailable or disabled.
     #[error("LLM unavailable: {message}")]
     LlmUnavailable {
         /// Details about the unavailability.
         message: String,
     },
 
-    /// The `claude` CLI returned a non-zero exit code.
+    /// The model provider failed to return a response.
     #[error("LLM expansion failed: {message}")]
     LlmFailed {
         /// The failure details.

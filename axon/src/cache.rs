@@ -23,9 +23,6 @@ const MANIFEST_FILE: &str = "manifest.toml";
 /// Subdirectory for cached intent expansions.
 const EXPANDED_DIR: &str = "expanded";
 
-/// Bump when unchanged Intent source can select a different template.
-const INTENT_REVISION: u32 = 1;
-
 // ---------------------------------------------------------------------------
 // Manifest
 // ---------------------------------------------------------------------------
@@ -53,6 +50,9 @@ pub struct CacheManifest {
     /// Expansion rules used for both cached source and its compiled binary.
     #[serde(default)]
     pub intent_revision: u32,
+    /// Prompt format used when model generation was enabled.
+    #[serde(default)]
+    pub prompt_version: u32,
     /// Cargo owns freshness of its dependency graph.
     #[serde(default)]
     pub uses_cargo: bool,
@@ -87,7 +87,10 @@ impl CacheManifest {
             ..Self::default()
         };
         let inputs = if record.entry.ends_with(".intent") {
-            record.intent_revision = INTENT_REVISION;
+            record.intent_revision = intent::templates::VERSION;
+            if use_llm {
+                record.prompt_version = intent::prompt::VERSION;
+            }
             &mut record.intent
         } else {
             &mut record.files
@@ -268,7 +271,8 @@ pub(crate) fn matches_build(dir: &Path, config: &ProjectConfig, mode: Option<boo
         && record.rustc_args == cortex::NATIVE_RUSTC_ARGS
         && record.entry == config.build.entry
         && record.version == config.project.version
-        && (!is_intent || record.intent_revision == INTENT_REVISION)
+        && (!is_intent || record.intent_revision == intent::templates::VERSION)
+        && (!is_intent || !record.use_llm || record.prompt_version == intent::prompt::VERSION)
         && (!is_intent || mode.is_none_or(|use_llm| use_llm == record.use_llm))
         && entry_hashes.contains_key(&record.entry)
         && output == Path::new(&record.output.binary_path)
@@ -554,6 +558,14 @@ mod tests {
         assert!(!is_up_to_date(&root, &config));
         let err = crate::build::build(&root, &config, false, false).unwrap_err();
         assert!(err.to_string().contains("no template matches intent"), "{err}");
+
+        old.intent_revision = intent::templates::VERSION;
+        old.use_llm = true;
+        save_manifest(&root, &old).unwrap();
+        assert!(!is_up_to_date(&root, &config), "build predates prompt versioning");
+        old.prompt_version = intent::prompt::VERSION;
+        save_manifest(&root, &old).unwrap();
+        assert!(is_up_to_date(&root, &config));
     }
 
     #[test]

@@ -219,19 +219,46 @@ Axon options, as in `axon run -- --verbose input.txt`.
 axon run
 ```
 
-### `axon expand <file> [--no-llm]`
+### `axon expand <file> [options]`
 
 Expand a `.intent` file to `.synapse` source and print
-it to stdout. Does not compile the result.
+the main program to stdout. Expansion type-checks the result, including
+generated modules, without compiling a native binary. It never reads or
+writes the expansion cache.
 
 | Flag | Description |
 |------|-------------|
-| `--no-llm` | Disable LLM fallback (templates only) |
+| `--no-llm` | Disable model generation |
+| `--no-templates` | Bypass templates even for supported operations |
+| `--model <id>` | Pass this model ID to Claude. Conflicts with `--no-llm` |
+| `--trace <path>` | Create a new TOML file with generation attempts |
 
 ```console
 axon expand examples/intent/modules/math.intent
-axon expand examples/intent/modules/math.intent --no-llm
+axon expand examples/intent/modules/math.intent --no-llm --trace templates.toml
+axon expand examples/intent/modules/math.intent --no-templates --model "$MODEL_ID" --trace model.toml
 ```
+
+Set `MODEL_ID` to the model identifier you want to evaluate. Without
+`--model` the local Claude CLI selects its default. With both routes
+disabled, a capability fails without calling Claude. Pipeline wiring
+always uses the compiler.
+
+The trace records the enabled routes and whether expansion succeeded.
+Each `[[attempts]]` table describes one selected template or provider
+call in order, including invalid responses and transport failures.
+It identifies the declaration, target kind, attempt number, route,
+version, elapsed microseconds and outcome. An `accepted` fragment can
+still fail when combined with other fragments.
+
+Provider digests cover the exact prompt and raw response bytes, before
+decoding or removing fences. Template digests cover the signature and
+intent, then the emitted code. Digests use SHA-256. Unavailable fields
+are omitted, including response hashes on transport failure and token
+or cost data when unknown. Claude text mode reports no usage data.
+A model ID records the requested identifier, which may be an alias.
+The trace excludes prompts, responses and diagnostics. Keep it private
+if declaration or model names are sensitive.
 
 To compile the expanded output:
 

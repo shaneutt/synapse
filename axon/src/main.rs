@@ -1,10 +1,11 @@
 #![deny(unsafe_code)]
 //! Axon CLI: the Synapse build tool binary.
 
-use std::{ffi::OsString, path::PathBuf, process::Command};
+use std::{ffi::OsString, fs::File, io::Write as _, path::PathBuf, process::Command};
 
 use axon::{build, project};
 use clap::{Parser, Subcommand};
+use intent::provider::{Attempt, Claude, Generation};
 
 // ---------------------------------------------------------------------------
 // CLI Types
@@ -17,6 +18,19 @@ struct Cli {
     /// The subcommand to execute.
     #[command(subcommand)]
     command: Cmd,
+}
+
+/// Evaluation metadata retained independently of the expansion result.
+#[derive(serde::Serialize)]
+struct Trace {
+    /// Whether template matching was enabled.
+    templates: bool,
+    /// Whether the expander was allowed to invoke a provider.
+    use_llm: bool,
+    /// Whether the complete expansion passed its checks.
+    success: bool,
+    /// Chronological attempts, including retries.
+    attempts: Vec<Attempt>,
 }
 
 /// Axon subcommands.
@@ -47,6 +61,15 @@ enum Cmd {
     Expand {
         /// Path to the `.intent` file.
         file: PathBuf,
+        /// Request a specific Claude model.
+        #[arg(long, conflicts_with = "no_llm")]
+        model: Option<String>,
+        /// Skip template matching, including for supported operations.
+        #[arg(long)]
+        no_templates: bool,
+        /// Write generation attempts to a new TOML file, even on failure.
+        #[arg(long)]
+        trace: Option<PathBuf>,
         /// Disable LLM fallback (template-only).
         #[arg(long)]
         no_llm: bool,
@@ -109,9 +132,31 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("{count} example{suffix} passed");
             Ok(())
         },
-        Cmd::Expand { file, no_llm } => {
-            let synapse = build::expand_intent_file(&file, !no_llm)?;
-            print!("{synapse}");
+        Cmd::Expand {
+            file,
+            model,
+            no_llm,
+            no_templates,
+            trace,
+        } => {
+            let output = trace.map(File::create_new).transpose()?;
+            let mut provider = Claude { model };
+            let mut generation = Generation::new(!no_templates, (!no_llm).then_some(&mut provider));
+            let mut attempts = Vec::new();
+            if output.is_some() {
+                generation = generation.with_trace(&mut attempts);
+            }
+            let result = build::expand_intent_file_with(&file, &mut generation);
+            if let Some(mut output) = output {
+                let trace = Trace {
+                    templates: !no_templates,
+                    use_llm: !no_llm,
+                    success: result.is_ok(),
+                    attempts,
+                };
+                output.write_all(toml::to_string(&trace)?.as_bytes())?;
+            }
+            print!("{}", result?.main_synapse);
             Ok(())
         },
         Cmd::New { name } => {

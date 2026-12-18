@@ -3,7 +3,15 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 use cortex::module::ModuleMap;
-use intent::{ast::IntentProgram, error::IntentError, expander::expand_checked, lexer::lex, parser::parse};
+use intent::{
+    ast::IntentProgram,
+    error::IntentError,
+    expander::{expand_checked, expand_with},
+    lexer::lex,
+    parser::parse,
+    provider::{Fixture, Generation, Outcome, Response, Route, Target, Usage},
+};
+use sha2::{Digest as _, Sha256};
 
 /// Test-owned files, isolated even when the Rust test runner uses multiple threads.
 struct Scratch(PathBuf);
@@ -196,7 +204,29 @@ application demo:
         assert!(matches!(error, IntentError::InvalidExample { .. }), "{error}");
     }
     assert!(!std::path::Path::new("count").exists());
-    let (generated, typed) = expand_checked(&app, true, &apis).unwrap();
+    let mut fixture = Fixture::new(responses[..4].iter().copied());
+    let mut attempts = Vec::new();
+    let mut generation = Generation::new(true, Some(&mut fixture)).with_trace(&mut attempts);
+    let actual = expand_with(&app, &apis, &mut generation).unwrap();
+    let expected = expand_checked(&app, true, &apis).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        attempts
+            .iter()
+            .map(|a| (a.name.as_str(), a.target, a.outcome))
+            .collect::<Vec<_>>(),
+        [
+            ("calculator", Target::Module, Outcome::Invalid),
+            ("calculator", Target::Module, Outcome::Accepted),
+            ("demo", Target::Application, Outcome::Invalid),
+            ("demo", Target::Application, Outcome::Accepted),
+        ],
+    );
+    for (idx, attempt) in attempts.iter().enumerate() {
+        let prompt = fs::read(format!("prompt{}", idx + 1)).unwrap();
+        assert_eq!(attempt.input_sha256, format!("{:x}", Sha256::digest(prompt)));
+    }
+    let (generated, typed) = expected;
     let module = cortex::compile_check_with_modules(&generated.modules["calculator"], &apis).unwrap();
     apis.insert(
         "calculator".to_owned(),
@@ -250,4 +280,117 @@ application demo:
     );
     let (expanded, _) = expand_checked(&weighted, true, &ModuleMap::new()).unwrap();
     assert!(expanded.main_synapse.contains("Int weight"));
+}
+
+#[test]
+fn templates_and_generation_are_independent_and_every_call_is_traced() {
+    let source = "module m:\n  capability number:\n    input: Int n\n    output: Int\n    intent: factorial";
+    let input = program(source);
+    let apis = ModuleMap::new();
+    let mut trace = vec![];
+    let mut fixture = Fixture::new([
+        "function number(Bool n) -> Int\n  returns 1",
+        "```synapse\nfunction number(Int n) -> Int\n  returns n\n```",
+    ]);
+
+    let (template, _) = expand_with(
+        &input,
+        &apis,
+        &mut Generation::new(true, Some(&mut fixture)).with_trace(&mut trace),
+    )
+    .unwrap();
+    assert_eq!(trace.len(), 1);
+    assert!(matches!(
+        trace[0].route,
+        Route::Template {
+            template: "factorial",
+            template_version: intent::templates::VERSION,
+        }
+    ));
+    assert_eq!(
+        trace[0].output_sha256,
+        Some(format!("{:x}", Sha256::digest(template.main_synapse.as_bytes())))
+    );
+    assert!(matches!(
+        expand_with(&input, &apis, &mut Generation::new(false, None).with_trace(&mut trace)),
+        Err(IntentError::NoTemplateMatch { .. })
+    ));
+    assert_eq!(trace.len(), 1);
+
+    let (model, typed) = expand_with(
+        &input,
+        &apis,
+        &mut Generation::new(false, Some(&mut fixture)).with_trace(&mut trace),
+    )
+    .unwrap();
+    assert_eq!(typed, cortex::compile_check(&model.main_synapse).unwrap());
+    assert_ne!(template, model);
+    assert_eq!(trace.len(), 3);
+    assert_eq!(trace[1].outcome, Outcome::Invalid);
+    assert_eq!(trace[1].attempt, 1);
+    assert_eq!(trace[2].outcome, Outcome::Accepted);
+    assert_eq!(trace[2].attempt, 2);
+    assert!(matches!(&trace[2].route, Route::Provider {
+        provider, model: None, prompt_version: intent::prompt::VERSION, usage
+    } if provider == "fixture" && *usage == Usage::default()));
+    let prompt = intent::prompt::build_prompt(&input.modules[0].capabilities[0]);
+    assert_eq!(
+        trace[1].input_sha256,
+        format!("{:x}", Sha256::digest(prompt.as_bytes()))
+    );
+    assert_ne!(trace[1].output_sha256, trace[2].output_sha256);
+
+    let exhausted = expand_with(
+        &input,
+        &apis,
+        &mut Generation::new(false, Some(&mut fixture)).with_trace(&mut trace),
+    );
+    assert!(matches!(exhausted, Err(IntentError::LlmFailed { .. })));
+    assert_eq!(trace.len(), 4);
+    assert!(
+        trace
+            .iter()
+            .all(|a| a.target == Target::Capability && a.name == "number")
+    );
+    assert_eq!(trace[3].outcome, Outcome::Failed);
+    assert_eq!(trace[3].output_sha256, None);
+}
+
+#[test]
+fn invalid_responses_retain_usage_and_raw_output_digests() {
+    let input = program("module m:\n  capability f:\n    output: Int\n    intent: return a number");
+    let usage = Usage {
+        input_tokens: Some(40),
+        output_tokens: Some(2),
+        cost_microusd: Some(0),
+    };
+    let mut fixture = Fixture::new([
+        Response {
+            bytes: vec![255],
+            usage,
+        },
+        Response::from("function f() -> Int\n  returns true"),
+    ]);
+    let mut attempts = vec![];
+    let mut generation = Generation::new(true, Some(&mut fixture)).with_trace(&mut attempts);
+    let error = expand_with(&input, &ModuleMap::new(), &mut generation).unwrap_err();
+    assert!(matches!(error, IntentError::LlmOutputInvalid { .. }));
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|a| a.outcome == Outcome::Invalid));
+    assert_eq!(attempts[0].output_sha256, Some(format!("{:x}", Sha256::digest([255]))));
+    assert!(matches!(attempts[0].route, Route::Provider { usage: actual, .. } if actual == usage));
+}
+
+#[test]
+fn capability_prompts_and_type_checks_share_the_resolved_apis() {
+    let input = program("module demo:\n  capability f:\n    output: Int\n    intent: use math");
+    let math = cortex::compile_check("pub function answer() -> Int\n  returns 42").unwrap();
+    let apis = ModuleMap::from([("math".to_owned(), cortex::module::extract_api("math", &math))]);
+    let mut fixture = Fixture::new(["import math\nfunction f() -> Int\n  returns math.answer()"]);
+    let mut generation = Generation::new(true, Some(&mut fixture));
+    let (expanded, typed) = expand_with(&input, &apis, &mut generation).unwrap();
+    assert_eq!(
+        typed,
+        cortex::compile_check_with_modules(&expanded.main_synapse, &apis).unwrap()
+    );
 }

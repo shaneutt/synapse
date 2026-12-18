@@ -273,6 +273,7 @@ name = "intent"
 version = "0.1.0"
 dependencies = [
  "cortex",
+ "serde",
  "sha2",
  "thiserror",
  "tracing",

@@ -711,3 +711,106 @@ fn application_examples_compile_project_relative_crates_outside_the_build_tree()
     assert!(!project.exists(".synapse-cache/manifest.toml"));
     Ok(())
 }
+
+#[test]
+fn expand_can_force_each_route_and_trace_success_and_failure_without_source() {
+    let project = Project::new("math.intent");
+    project.write(
+        "math.intent",
+        &format!("{}    examples:\n      - main(7) -> 5040\n", math("factorial")),
+    );
+    project.write("examples.toml", "hidden = 'private case'");
+    project.script(
+        "claude",
+        r#"#!/bin/sh
+set -eu
+[ "$5" = "--model" ]
+[ "$6" = "pinned-model" ]
+printf '%s' "$2" > prompt
+exec cat main.response
+"#,
+    );
+    let load = |path: &str| {
+        let text = fs::read_to_string(project.0.path().join(path)).unwrap();
+        for secret in [
+            "main(7) -> 5040",
+            "private case",
+            "returns n",
+            "broken response",
+            "REQUIRED EXAMPLES",
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        text.parse::<toml::Table>().unwrap()
+    };
+    let template = project.axon(&["expand", "math.intent", "--no-llm", "--trace", "template.toml"]);
+    assert!(template.status.success(), "{template:?}");
+    assert!(!project.exists("prompt"));
+    let trace = load("template.toml");
+    assert_eq!(trace["success"].as_bool(), Some(true));
+    let attempts = trace["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["template"].as_str(), Some("factorial"));
+
+    let expand = |path| {
+        project.axon(&[
+            "expand",
+            "math.intent",
+            "--no-templates",
+            "--model",
+            "pinned-model",
+            "--trace",
+            path,
+        ])
+    };
+    assert!(!expand("math.intent").status.success(), "refuse to overwrite input");
+    assert!(!project.exists("prompt"));
+    project.write("main.response", "function main(Int n) -> Int\n  returns n");
+    let model = expand("model.toml");
+    assert!(model.status.success(), "{model:?}");
+    assert_ne!(model.stdout, template.stdout);
+    let prompt = fs::read_to_string(project.0.path().join("prompt")).unwrap();
+    assert!(prompt.contains("main(7) -> 5040"));
+    assert!(!prompt.contains("private case"));
+    let trace = load("model.toml");
+    assert_eq!(trace["templates"].as_bool(), Some(false));
+    let attempts = trace["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let attempt = &attempts[0];
+    assert_eq!(attempt["provider"].as_str(), Some("claude"));
+    assert_eq!(attempt["model"].as_str(), Some("pinned-model"));
+    assert_eq!(attempt["outcome"].as_str(), Some("accepted"));
+    assert_eq!(
+        attempt["input_sha256"].as_str().unwrap(),
+        axon::cache::hash_string(&prompt)
+    );
+    assert!(attempt.get("input_tokens").is_none());
+    assert!(attempt["elapsed_us"].as_integer().unwrap() >= 0);
+
+    project.write("main.response", "broken response");
+    let failed = expand("failed.toml");
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    let trace = load("failed.toml");
+    assert_eq!(trace["success"].as_bool(), Some(false));
+    let attempts = trace["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|a| a["outcome"].as_str() == Some("invalid")));
+    assert_eq!(attempts[1]["attempt"].as_integer(), Some(2));
+
+    project.script("claude", "#!/bin/sh\necho 'private case' >&2\nexit 1\n");
+    let transport = expand("transport.toml");
+    assert!(!transport.status.success());
+    let trace = load("transport.toml");
+    let attempts = trace["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["outcome"].as_str(), Some("failed"));
+    assert!(attempts[0].get("output_sha256").is_none());
+
+    project.write("math.intent", "invalid");
+    assert!(!expand("empty.toml").status.success());
+    let trace = load("empty.toml");
+    assert_eq!(trace["success"].as_bool(), Some(false));
+    assert!(trace["attempts"].as_array().unwrap().is_empty());
+    assert!(!project.exists(".synapse-cache"));
+}

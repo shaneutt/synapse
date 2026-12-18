@@ -1,4 +1,4 @@
-use std::{collections::HashMap, process::Command};
+use std::{collections::HashMap, time::Instant};
 
 use cortex::{
     module::{ModuleApi, ModuleMap, extract_api},
@@ -6,9 +6,11 @@ use cortex::{
 };
 
 use crate::{
-    ast::{Application, Capability, Property},
+    ast::{Application, Capability, Pipeline, Property},
     error::IntentError,
-    guardrails, prompt, validator,
+    guardrails, prompt,
+    provider::{Attempt, Claude, Generation, Outcome, Route, Target, Usage, digest, elapsed_us},
+    validator,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,7 +59,14 @@ pub struct ExpandedApplication {
 /// [`IntentError`]: crate::error::IntentError
 pub fn expand_with_claude(cap: &Capability) -> Result<String, IntentError> {
     validator::validate_capability_examples(cap)?;
-    Ok(generate_capability(cap)?.0)
+    let mut claude = Claude::default();
+    Ok(generate_capability(
+        cap,
+        &[],
+        &ModuleMap::new(),
+        &mut Generation::new(false, Some(&mut claude)),
+    )?
+    .0)
 }
 
 /// Generates a standalone `.synapse` module via the `claude` CLI.
@@ -77,7 +86,15 @@ pub fn expand_new_module(
     properties: &[Property],
     other_apis: &HashMap<String, ModuleApi>,
 ) -> Result<String, IntentError> {
-    Ok(generate_module(module_name, properties, other_apis, None)?.0)
+    let mut claude = Claude::default();
+    Ok(generate_module(
+        module_name,
+        properties,
+        other_apis,
+        None,
+        &mut Generation::new(false, Some(&mut claude)),
+    )?
+    .0)
 }
 
 /// Expands an [`Application`] directly into `.synapse` source code
@@ -117,7 +134,8 @@ pub fn expand_new_module(
 /// [`IntentError`]: crate::error::IntentError
 pub fn expand_application(app: &Application, apis: &HashMap<String, ModuleApi>) -> Result<String, IntentError> {
     validator::validate_application(app)?;
-    Ok(generate_application(app, apis)?.0)
+    let mut claude = Claude::default();
+    Ok(generate_application(app, apis, &mut Generation::new(false, Some(&mut claude)))?.0)
 }
 
 /// Checks the declared imports and exact entry signature of a typed application.
@@ -178,11 +196,22 @@ pub fn generated_module_api(module_name: &str, typed: &TypedProgram) -> Result<M
 }
 
 /// Generates the main program and retains the actual typed tree for Axon.
-pub(crate) fn generate_application(app: &Application, apis: &ModuleMap) -> Result<(String, TypedProgram), IntentError> {
-    generate(&app.name, &prompt::build_application_prompt(app, apis), apis, |typed| {
-        validate_application_output(app, &typed)?;
-        Ok(typed)
-    })
+pub(crate) fn generate_application(
+    app: &Application,
+    apis: &ModuleMap,
+    generation: &mut Generation<'_>,
+) -> Result<(String, TypedProgram), IntentError> {
+    generate(
+        generation,
+        Target::Application,
+        &app.name,
+        &prompt::build_application_prompt(app, apis),
+        apis,
+        |typed| {
+            validate_application_output(app, &typed)?;
+            Ok(typed)
+        },
+    )
 }
 
 /// Verifies exports inside the retry boundary, using all previously resolved module APIs.
@@ -191,8 +220,11 @@ pub(crate) fn generate_module(
     properties: &[Property],
     apis: &ModuleMap,
     app: Option<&Application>,
+    generation: &mut Generation<'_>,
 ) -> Result<(String, ModuleApi), IntentError> {
     generate(
+        generation,
+        Target::Module,
         name,
         &prompt::build_new_module_prompt(name, properties, apis),
         apis,
@@ -206,52 +238,94 @@ pub(crate) fn generate_module(
 }
 
 /// Validates the requested capability and retains the parsed imports for composition.
-pub(crate) fn generate_capability(cap: &Capability) -> Result<(String, TypedProgram), IntentError> {
-    generate(&cap.name, &prompt::build_prompt(cap), &ModuleMap::new(), |typed| {
-        let params = cap.inputs.iter().map(|p| (p.ty.as_str(), p.name.as_str()));
-        require_signature(
-            &cap.name,
-            &typed,
-            &cap.name,
-            params,
-            cap.output.as_deref().unwrap_or("Int"),
-        )?;
-        Ok(typed)
-    })
+pub(crate) fn generate_capability(
+    cap: &Capability,
+    pipelines: &[Pipeline],
+    apis: &ModuleMap,
+    generation: &mut Generation<'_>,
+) -> Result<(String, TypedProgram), IntentError> {
+    generate(
+        generation,
+        Target::Capability,
+        &cap.name,
+        &prompt::build_capability_prompt(cap, pipelines, apis),
+        apis,
+        |typed| {
+            let params = cap.inputs.iter().map(|p| (p.ty.as_str(), p.name.as_str()));
+            require_signature(
+                &cap.name,
+                &typed,
+                &cap.name,
+                params,
+                cap.output.as_deref().unwrap_or("Int"),
+            )?;
+            Ok(typed)
+        },
+    )
 }
 
 /// Validates each response before accepting it. Only invalid generated text is retryable.
 fn generate<T>(
+    generation: &mut Generation<'_>,
+    target: Target,
     name: &str,
     prompt: &str,
     apis: &ModuleMap,
     verify: impl Fn(TypedProgram) -> Result<T, IntentError>,
 ) -> Result<(String, T), IntentError> {
-    let attempt = || {
-        let output = Command::new("claude")
-            .args(["-p", prompt, "--output-format", "text"])
-            .output()
-            .map_err(|e| IntentError::LlmUnavailable {
-                message: format!("failed to run 'claude': {e}. Is Claude Code installed?"),
-            })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(IntentError::LlmFailed {
-                message: format!("claude exited with {}: {stderr}", output.status),
-            });
-        }
-
-        let response = String::from_utf8(output.stdout).map_err(|_| invalid(name, "response is not UTF-8"))?;
-        let code = extract_source(&response).ok_or_else(|| invalid(name, "incomplete markdown fence"))?;
+    let provider = generation
+        .provider
+        .as_deref_mut()
+        .ok_or_else(|| IntentError::LlmUnavailable {
+            message: "model generation is disabled".to_owned(),
+        })?;
+    let check = |bytes: &[u8]| {
+        let response = std::str::from_utf8(bytes).map_err(|_| invalid(name, "response is not UTF-8"))?;
+        let code = extract_source(response).ok_or_else(|| invalid(name, "incomplete markdown fence"))?;
         let typed = cortex::compile_check_with_modules(code, apis).map_err(|e| invalid(name, e.to_string()))?;
         let checked = verify(typed)?;
         Ok((code.to_owned(), checked))
     };
 
-    match attempt() {
-        Err(IntentError::LlmOutputInvalid { message, .. }) => {
-            tracing::warn!(name, error = %message, "first LLM attempt invalid, retrying");
-            attempt()
+    let mut attempt = |number| {
+        let start = Instant::now();
+        let response = provider.generate(prompt);
+        let elapsed_us = elapsed_us(start);
+        let (response, result) = match response {
+            Ok(response) => {
+                let result = check(&response.bytes);
+                (Some(response), result)
+            },
+            Err(error) => (None, Err(error.into())),
+        };
+        if let Some(trace) = &mut generation.trace {
+            trace.push(Attempt {
+                name: name.to_owned(),
+                attempt: number,
+                elapsed_us,
+                input_sha256: digest(prompt.as_bytes()),
+                outcome: match (&response, &result) {
+                    (None, _) => Outcome::Failed,
+                    (Some(_), Err(_)) => Outcome::Invalid,
+                    (Some(_), Ok(_)) => Outcome::Accepted,
+                },
+                output_sha256: response.as_ref().map(|r| digest(&r.bytes)),
+                route: Route::Provider {
+                    model: provider.model().map(str::to_owned),
+                    prompt_version: prompt::VERSION,
+                    provider: provider.name().to_owned(),
+                    usage: response.map_or_else(Usage::default, |r| r.usage),
+                },
+                target,
+            });
+        }
+        result
+    };
+
+    match attempt(1) {
+        Err(IntentError::LlmOutputInvalid { .. }) => {
+            tracing::warn!(name, "first LLM attempt invalid, retrying");
+            attempt(2)
         },
         result => result,
     }

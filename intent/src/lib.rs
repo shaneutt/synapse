@@ -14,12 +14,14 @@ pub mod expander;
 pub mod guardrails;
 /// Lexer for intent source files.
 pub mod lexer;
-/// LLM-backed code generation via the `claude` CLI.
+/// Shared model response validation and generation.
 pub mod llm;
 /// Recursive-descent parser for intent files.
 pub mod parser;
 /// Prompt construction for LLM expansion.
 pub mod prompt;
+/// Generation providers, routing and evaluation records.
+pub mod provider;
 /// Template-based code generation for common patterns.
 pub mod templates;
 /// Token and span types for the intent lexer.

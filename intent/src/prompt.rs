@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Write as _};
 
-use cortex::module::ModuleApi;
+use cortex::module::{ModuleApi, ModuleMap};
 
-use crate::ast::{Application, Capability, CapabilityKind, Property};
+use crate::ast::{Application, Capability, CapabilityKind, Pipeline, Property};
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+/// Revision of the generation prompts, including embedded language guidance.
+pub const VERSION: u32 = 1;
 
 /// The Synapse language reference, compiled in from `docs/language.md`.
 const LANGUAGE_SPEC: &str = include_str!("../../docs/language.md");
@@ -30,7 +33,7 @@ CRITICAL TYPE RULES:
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Builds a prompt for the `claude` CLI to expand a single [`Capability`]
+/// Builds a prompt for the provider to expand a single [`Capability`]
 /// into valid Synapse code. Includes the full language specification.
 ///
 /// ```
@@ -43,22 +46,51 @@ CRITICAL TYPE RULES:
 ///
 /// [`Capability`]: crate::ast::Capability
 pub fn build_prompt(cap: &Capability) -> String {
-    let params = cap
-        .inputs
-        .iter()
-        .map(|p| format!("{} {}", p.ty, p.name))
-        .collect::<Vec<_>>()
-        .join(", ");
+    build_capability_prompt(cap, &[], &ModuleMap::new())
+}
+
+/// Attach only visible examples for this declaration and chains that use it.
+pub(crate) fn build_capability_prompt(cap: &Capability, pipelines: &[Pipeline], apis: &ModuleMap) -> String {
+    let apis_section = format_apis(apis, None);
+    let mut examples = String::new();
+    if !cap.examples.is_empty() {
+        examples.push_str("\nREQUIRED EXAMPLES:\n");
+        for case in &cap.examples {
+            writeln!(examples, "  {case}").expect("write to string");
+        }
+    }
+    for pipe in pipelines {
+        if pipe.examples.is_empty() || !pipe.steps.iter().any(|step| step.capability == cap.name) {
+            continue;
+        }
+        let chain = pipe
+            .steps
+            .iter()
+            .map(|step| format!("{}({})", step.capability, step.args.join(", ")))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        writeln!(
+            examples,
+            "\nPipeline {} calls {chain}. These examples apply to the whole pipeline. Do not implement it.",
+            pipe.name
+        )
+        .expect("write to string");
+        for case in &pipe.examples {
+            writeln!(examples, "  {case}").expect("write to string");
+        }
+    }
+    let params = format_parameters(cap);
     let output = cap.output.as_deref().unwrap_or("Int");
 
     format!(
         r#"You are generating code in Synapse, a purely functional language.
 
+Prompt version {VERSION}
 {BUILTIN_SIGNATURES}
 
 SYNAPSE LANGUAGE REFERENCE:
 {LANGUAGE_SPEC}
-
+{apis_section}
 RULES:
 1. ONLY use Cons/Nil patterns when the scrutinee is a List type
 2. ONLY use true/false patterns when the scrutinee is a Bool expression
@@ -73,12 +105,21 @@ GENERATE THIS FUNCTION:
   Parameters: {params}
   Return type: {output}
   Behavior: {intent}
-
+{examples}
 Output ONLY valid Synapse code. No markdown, no backticks, no explanation, no comments.
 Place any required imports before any function declarations."#,
         name = cap.name,
         intent = cap.intent,
     )
+}
+
+/// Parameter order and spelling are part of the generation request.
+pub(crate) fn format_parameters(cap: &Capability) -> String {
+    cap.inputs
+        .iter()
+        .map(|p| format!("{} {}", p.ty, p.name))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The application entry point uses the same order for prompting and validation.
@@ -107,7 +148,7 @@ pub(crate) fn main_parameters(app: &Application) -> impl Iterator<Item = (&str, 
         )
 }
 
-/// Builds a prompt for the `claude` CLI to expand an [`Application`]
+/// Builds a prompt for the provider to expand an [`Application`]
 /// directly into valid `.synapse` code in a single LLM call.
 ///
 /// The prompt includes the full language spec, built-in signatures,
@@ -131,6 +172,7 @@ pub fn build_application_prompt(app: &Application, apis: &HashMap<String, Module
     format!(
         r#"You are generating a complete program in Synapse, a purely functional language.
 
+Prompt version {VERSION}
 {BUILTIN_SIGNATURES}
 
 SYNAPSE LANGUAGE REFERENCE:
@@ -183,7 +225,7 @@ Start directly with "import" or "function"."#,
     )
 }
 
-/// Builds a prompt for the `claude` CLI to generate a standalone
+/// Builds a prompt for the provider to generate a standalone
 /// `.synapse` module with `pub` functions.
 ///
 /// The prompt includes:
@@ -222,24 +264,12 @@ pub fn build_new_module_prompt(
         purpose.push_str("  - (no specific properties provided)\n");
     }
 
-    let mut apis_section = String::new();
-    if !other_apis.is_empty() {
-        apis_section.push_str("\nOTHER AVAILABLE MODULE APIs:\n");
-        let mut modules: Vec<_> = other_apis.iter().collect();
-        modules.sort_unstable_by_key(|(name, _)| *name);
-        for (name, api) in modules {
-            if name == module_name {
-                continue;
-            }
-            apis_section.push_str(&format!("  {name}:\n"));
-            format_api_functions(&mut apis_section, Some(api));
-        }
-        apis_section.push('\n');
-    }
+    let apis_section = format_apis(other_apis, Some(module_name));
 
     format!(
         r#"You are generating a Synapse MODULE named "{module_name}".
 
+Prompt version {VERSION}
 {BUILTIN_SIGNATURES}
 
 SYNAPSE LANGUAGE REFERENCE:
@@ -279,6 +309,25 @@ Output ONLY valid Synapse code."#,
 // ---------------------------------------------------------------------------
 // Prompt Formatting Utilities
 // ---------------------------------------------------------------------------
+
+/// Keep the API order independent of randomized map iteration.
+fn format_apis(other_apis: &ModuleMap, exclude: Option<&str>) -> String {
+    let mut apis_section = String::new();
+    if !other_apis.is_empty() {
+        apis_section.push_str("\nOTHER AVAILABLE MODULE APIs:\n");
+        let mut modules: Vec<_> = other_apis.iter().collect();
+        modules.sort_unstable_by_key(|(name, _)| *name);
+        for (name, api) in modules {
+            if Some(name.as_str()) == exclude {
+                continue;
+            }
+            apis_section.push_str(&format!("  {name}:\n"));
+            format_api_functions(&mut apis_section, Some(api));
+        }
+        apis_section.push('\n');
+    }
+    apis_section
+}
 
 /// Formats the capabilities section for the application prompt.
 ///
@@ -446,6 +495,44 @@ mod tests {
     use crate::ast::{
         ArgsDef, CapabilityDef, CapabilityKind, PositionalDef, Property, RustCrateSpec, StructuredIntent,
     };
+
+    #[test]
+    fn capability_prompts_scope_visible_examples_to_their_target_and_show_resolved_apis() {
+        let input = r#"module demo:
+  capability render:
+    input: String text
+    output: String
+    intent: quote the text
+    examples:
+      - render("one") -> "\"one\""
+  capability echo:
+    input: String text
+    output: String
+    intent: echo
+    examples:
+      - echo("unrelated") -> "unrelated"
+  pipeline chain:
+    render(x) -> echo(y)
+    examples:
+      - chain("two") -> "\"two\""
+  pipeline other:
+    echo(x)
+    examples:
+      - other("unused") -> "unused""#;
+        let parsed = crate::parser::parse(&crate::lexer::lex(input).unwrap()).unwrap();
+        crate::validator::validate_for_expansion(&parsed).unwrap();
+        let module = &parsed.modules[0];
+        let api = cortex::compile_check("pub function answer() -> Int\n  returns 42").unwrap();
+        let apis = ModuleMap::from([("math".to_owned(), cortex::module::extract_api("math", &api))]);
+        let prompt = build_capability_prompt(&module.capabilities[0], &module.pipelines, &apis);
+        assert!(prompt.contains(r#"render("one") -> "\"one\"""#));
+        assert!(prompt.contains("render(x) -> echo(y)"));
+        assert!(prompt.contains(r#"chain("two") -> "\"two\"""#));
+        assert!(!prompt.contains("unrelated"));
+        assert!(!prompt.contains("unused"));
+        assert!(prompt.contains("math:\n    answer() -> Int"));
+        assert!(prompt.contains(&format!("Prompt version {VERSION}")));
+    }
 
     #[test]
     fn generated_capabilities_and_modules_allow_leading_imports() {

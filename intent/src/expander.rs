@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    time::Instant,
 };
 
 use cortex::{
@@ -13,6 +14,7 @@ use crate::{
     ast::{Capability, CapabilityKind, IntentProgram, Pipeline},
     error::IntentError,
     llm::{self, ExpandedApplication},
+    provider::{Attempt, Claude, Generation, Outcome, Route, Target, digest, elapsed_us},
     templates, validator,
 };
 
@@ -139,14 +141,53 @@ pub fn expand_checked(
     use_llm: bool,
     apis: &ModuleMap,
 ) -> Result<(ExpandedApplication, TypedProgram), IntentError> {
+    let mut claude = Claude::default();
+    expand_with(
+        program,
+        apis,
+        &mut Generation::new(true, use_llm.then_some(&mut claude)),
+    )
+}
+
+/// Expand a program with caller-selected routes and an optional trace.
+///
+/// An absent provider disables model calls. Disabling templates forces
+/// every capability through the provider. Applications always require a
+/// provider, while pipeline wiring is deterministic in either mode.
+///
+/// ```
+/// # use cortex::module::ModuleMap;
+/// # use intent::{expander::expand_with, lexer::lex, parser::parse, provider::{Fixture, Generation, Outcome}};
+/// let source = "module m:\n  capability f:\n    input: Int x\n    output: Int\n    intent: factorial";
+/// let program = parse(&lex(source)?)?;
+/// let mut fixture = Fixture::new(["invalid", "function f(Int x) -> Int\n  returns x"]);
+/// let mut trace = Vec::new();
+/// let mut generation = Generation::new(false, Some(&mut fixture)).with_trace(&mut trace);
+/// let (expanded, _) = expand_with(&program, &ModuleMap::new(), &mut generation)?;
+/// assert!(expanded.main_synapse.contains("returns x"));
+/// assert_eq!(trace.len(), 2);
+/// assert_eq!(trace[0].outcome, Outcome::Invalid);
+/// assert_eq!(trace[1].outcome, Outcome::Accepted);
+/// # Ok::<(), intent::error::IntentError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`IntentError`] on validation, routing, provider or compilation
+/// failure. Any attempts made before the failure remain in the trace.
+pub fn expand_with(
+    program: &IntentProgram,
+    apis: &ModuleMap,
+    generation: &mut Generation<'_>,
+) -> Result<(ExpandedApplication, TypedProgram), IntentError> {
     validator::validate_for_expansion(program)?;
     if let Some(app) = program.applications.first() {
-        if !use_llm {
+        if generation.provider.is_none() {
             return Err(IntentError::LlmUnavailable {
                 message: "application expansion requires LLM (remove --no-llm)".to_owned(),
             });
         }
-        return expand_application_with_modules(app, apis);
+        return expand_application_with_modules(app, apis, generation);
     }
 
     let reserved = declaration_names(program)?;
@@ -154,10 +195,10 @@ pub fn expand_checked(
     let mut imports = Vec::new();
     for module in &program.modules {
         for cap in &module.capabilities {
-            if let Some(code) = templates::expand_with_names(cap, &reserved) {
+            if let Some(code) = select_template(cap, &reserved, generation) {
                 output.push_str(&code);
-            } else if use_llm {
-                let (code, typed) = llm::generate_capability(cap)?;
+            } else if generation.provider.is_some() {
+                let (code, typed) = llm::generate_capability(cap, &module.pipelines, apis, generation)?;
                 append_fragment(&mut output, &mut imports, &code, typed);
             } else {
                 return Err(IntentError::NoTemplateMatch {
@@ -191,6 +232,36 @@ pub fn expand_checked(
         },
         typed,
     ))
+}
+
+/// Template selection uses the declaration and helper namespace. Its trace
+/// identifies the actual operation even when the function uses an alias.
+fn select_template(cap: &Capability, reserved: &HashSet<&str>, generation: &mut Generation<'_>) -> Option<String> {
+    if !generation.templates {
+        return None;
+    }
+    let start = Instant::now();
+    let (template, code) = templates::expand_with_names(cap, reserved)?;
+    if let Some(trace) = &mut generation.trace {
+        let elapsed_us = elapsed_us(start);
+        let params = crate::prompt::format_parameters(cap);
+        let output = cap.output.as_deref().unwrap_or("?");
+        let request = format!("{}({params}) -> {output}\n{}", cap.name, cap.intent);
+        trace.push(Attempt {
+            name: cap.name.clone(),
+            attempt: 1,
+            elapsed_us,
+            input_sha256: digest(request.as_bytes()),
+            outcome: Outcome::Accepted,
+            output_sha256: Some(digest(code.as_bytes())),
+            route: Route::Template {
+                template,
+                template_version: templates::VERSION,
+            },
+            target: Target::Capability,
+        });
+    }
+    Some(code)
 }
 
 /// Reserves user declarations in the single namespace emitted for all Intent modules.
@@ -240,17 +311,18 @@ fn append_fragment(output: &mut String, imports: &mut Vec<Import>, source: &str,
 fn expand_application_with_modules(
     app: &crate::ast::Application,
     base_apis: &ModuleMap,
+    generation: &mut Generation<'_>,
 ) -> Result<(ExpandedApplication, TypedProgram), IntentError> {
     let mut apis = Cow::Borrowed(base_apis);
     let mut modules = HashMap::new();
     for cap in &app.capabilities {
         if cap.kind == CapabilityKind::NewModule {
-            let (source, api) = llm::generate_module(&cap.name, &app.intent.properties, &apis, Some(app))?;
+            let (source, api) = llm::generate_module(&cap.name, &app.intent.properties, &apis, Some(app), generation)?;
             apis.to_mut().insert(cap.name.clone(), api);
             modules.insert(cap.name.clone(), source);
         }
     }
-    let (main_synapse, typed) = llm::generate_application(app, &apis)?;
+    let (main_synapse, typed) = llm::generate_application(app, &apis, generation)?;
     Ok((ExpandedApplication { main_synapse, modules }, typed))
 }
 

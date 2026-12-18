@@ -2,6 +2,9 @@ use std::collections::HashSet;
 
 use crate::ast::Capability;
 
+/// Revision of template selection and emitted source used for cache invalidation.
+pub const VERSION: u32 = 1;
+
 /// Attempts to match a capability's intent phrase to a known template
 /// and generate the corresponding `.synapse` function body.
 ///
@@ -37,12 +40,12 @@ use crate::ast::Capability;
 /// assert!(expand_capability(&novel).is_none());
 /// ```
 pub fn expand_capability(cap: &Capability) -> Option<String> {
-    expand_with_names(cap, &HashSet::new())
+    expand_with_names(cap, &HashSet::new()).map(|(_, code)| code)
 }
 
 /// Matches the whole request so a qualifier cannot silently change the operation.
 /// The caller reserves all user declarations before assigning helper names.
-pub(crate) fn expand_with_names(cap: &Capability, reserved: &HashSet<&str>) -> Option<String> {
+pub(crate) fn expand_with_names(cap: &Capability, reserved: &HashSet<&str>) -> Option<(&'static str, String)> {
     let mut phrase = String::with_capacity(cap.intent.len());
     for word in cap.intent.split_whitespace() {
         if !phrase.is_empty() {
@@ -58,15 +61,15 @@ pub(crate) fn expand_with_names(cap: &Capability, reserved: &HashSet<&str>) -> O
 
     match cap.inputs.as_slice() {
         [input] if input.ty == "Int" && output("Int") => match phrase {
-            "factorial" | "factorial of n" | "factorial using recursion" => Some(emit_factorial(cap)),
+            "factorial" | "factorial of n" | "factorial using recursion" => Some(("factorial", emit_factorial(cap))),
             "fib" | "fibonacci" | "fibonacci of n" | "fibonacci number" | "nth fibonacci number" => {
-                Some(emit_fibonacci(cap, &helper()))
+                Some(("fibonacci", emit_fibonacci(cap, &helper())))
             },
             _ => None,
         },
         [left, right] if left.ty == "Int" && right.ty == "Int" && output("Int") => match phrase {
-            "gcd" | "greatest common divisor" | "gcd using euclidean algorithm" => Some(emit_gcd(cap)),
-            "power" | "exponent" | "power/exponent" => Some(emit_power(cap)),
+            "gcd" | "greatest common divisor" | "gcd using euclidean algorithm" => Some(("gcd", emit_gcd(cap))),
+            "power" | "exponent" | "power/exponent" => Some(("power", emit_power(cap))),
             _ => None,
         },
         [input] if input.ty.starts_with("List<") && input.ty.ends_with('>') => {
@@ -75,17 +78,21 @@ pub(crate) fn expand_with_names(cap: &Capability, reserved: &HashSet<&str>) -> O
                 "sum" | "sum elements" | "sum all elements" | "sum all elements using recursion"
                     if integers && output("Int") =>
                 {
-                    Some(emit_sum(cap))
+                    Some(("sum", emit_sum(cap)))
                 },
                 "max" | "maximum" | "find maximum" | "find maximum in list" if integers && output("Int") => {
-                    Some(emit_max(cap, &helper()))
+                    Some(("max", emit_max(cap, &helper())))
                 },
                 "min" | "minimum" | "find minimum" | "find minimum in list" if integers && output("Int") => {
-                    Some(emit_min(cap, &helper()))
+                    Some(("min", emit_min(cap, &helper())))
                 },
-                "length" | "length of list" | "count" | "count elements" if output("Int") => Some(emit_length(cap)),
-                "reverse" | "reverse list" if output(&input.ty) => Some(emit_reverse(cap, &helper())),
-                "map double" | "map double over list" if integers && output(&input.ty) => Some(emit_map(cap)),
+                "length" | "length of list" | "count" | "count elements" if output("Int") => {
+                    Some(("length", emit_length(cap)))
+                },
+                "reverse" | "reverse list" if output(&input.ty) => Some(("reverse", emit_reverse(cap, &helper()))),
+                "map double" | "map double over list" if integers && output(&input.ty) => {
+                    Some(("map_double", emit_map(cap)))
+                },
                 "filter positives"
                 | "filter positive integers"
                 | "filter positive values"
@@ -94,7 +101,7 @@ pub(crate) fn expand_with_names(cap: &Capability, reserved: &HashSet<&str>) -> O
                 | "filter the list to keep only positive integers"
                     if integers && output(&input.ty) =>
                 {
-                    Some(emit_filter(cap))
+                    Some(("filter_positive", emit_filter(cap)))
                 },
                 _ => None,
             }
@@ -405,7 +412,7 @@ mod tests {
     #[test]
     fn helper_names_avoid_user_declarations_and_parameters() {
         let cap = make_cap("f", vec![("Int", "f_helper")], "Int", "compute fib");
-        let code = expand_with_names(&cap, &HashSet::from(["f_helper0"])).unwrap();
+        let (_, code) = expand_with_names(&cap, &HashSet::from(["f_helper0"])).unwrap();
         assert!(code.contains("function f_helper00("));
         assert!(cortex::compile_check(&code).is_ok());
     }

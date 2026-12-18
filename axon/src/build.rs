@@ -10,7 +10,11 @@ use cortex::{
     emitter::{AppEnvVar, AppFlag, AppMeta, AppPositional, CrateSpec},
     typed_ast::TypedProgram,
 };
-use intent::ast::{Application, CapabilityKind, Example};
+use intent::{
+    ast::{Application, CapabilityKind, Example},
+    llm::ExpandedApplication,
+    provider::{Claude, Generation},
+};
 
 mod examples;
 mod suite;
@@ -654,7 +658,9 @@ pub fn to_app_meta(app: &Application) -> AppMeta {
 ///
 /// Returns an error if lexing, parsing, or expansion fails.
 pub fn expand_intent_source(source: &str, use_llm: bool) -> Result<String, Box<dyn std::error::Error>> {
-    expand_at(Path::new("."), source, use_llm)
+    let mut claude = Claude::default();
+    let mut generation = Generation::new(true, use_llm.then_some(&mut claude));
+    Ok(expand_at(Path::new("."), source, &mut generation)?.main_synapse)
 }
 
 /// Expand an intent file with project-relative imports, or file-relative
@@ -675,24 +681,54 @@ pub fn expand_intent_source(source: &str, use_llm: bool) -> Result<String, Box<d
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn expand_intent_file(path: &Path, use_llm: bool) -> Result<String, Box<dyn std::error::Error>> {
+    let mut claude = Claude::default();
+    let mut generation = Generation::new(true, use_llm.then_some(&mut claude));
+    Ok(expand_intent_file_with(path, &mut generation)?.main_synapse)
+}
+
+/// Resolve the file's imports and return a fresh expansion, including generated
+/// modules. This operation never consults or updates the build cache.
+///
+/// ```
+/// # use axon::build::expand_intent_file_with;
+/// # use intent::provider::{Fixture, Generation};
+/// # let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("demo.intent");
+/// std::fs::write(&path, "application demo:\n  intent: exit successfully")?;
+/// let mut fixture = Fixture::new(["function main() -> Int\n  returns 0"]);
+/// let mut generation = Generation::new(false, Some(&mut fixture));
+/// let expanded = expand_intent_file_with(&path, &mut generation)?;
+/// assert!(expanded.main_synapse.contains("returns 0"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an error on invalid input, unresolved imports or failed expansion.
+pub fn expand_intent_file_with(
+    path: &Path,
+    generation: &mut Generation<'_>,
+) -> Result<ExpandedApplication, Box<dyn std::error::Error>> {
     let dir = if Path::new("synapse.toml").is_file() {
         Path::new(".")
     } else {
         path.parent().unwrap_or(Path::new("."))
     };
-    expand_at(dir, &fs::read_to_string(path)?, use_llm)
+    expand_at(dir, &fs::read_to_string(path)?, generation)
 }
 
 /// Resolve application imports without publishing any build artifacts.
-fn expand_at(dir: &Path, source: &str, use_llm: bool) -> Result<String, Box<dyn std::error::Error>> {
-    let program = parse_intent(source, use_llm)?;
+fn expand_at(
+    dir: &Path,
+    source: &str,
+    generation: &mut Generation<'_>,
+) -> Result<ExpandedApplication, Box<dyn std::error::Error>> {
+    let program = parse_intent(source, generation.provider.is_some())?;
     let mut modules = Modules::default();
     if let Some(app) = program.applications.first() {
         modules.capabilities(dir, &app.capabilities, &mut CacheManifest::default())?;
     }
-    Ok(intent::expander::expand_checked(&program, use_llm, &modules.apis)?
-        .0
-        .main_synapse)
+    Ok(intent::expander::expand_with(&program, &modules.apis, generation)?.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -860,7 +896,7 @@ mod tests {
             cortex::compile_check(&result.entry.synapse_source).unwrap()
         );
         let digest = cache::hash_string(&toml::to_string(&result.manifest).unwrap());
-        let invalid = intent::llm::ExpandedApplication {
+        let invalid = ExpandedApplication {
             main_synapse: "value x = undefined".to_owned(),
             modules: HashMap::new(),
         };

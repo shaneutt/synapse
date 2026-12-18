@@ -286,6 +286,7 @@ to existing struct literals. Each `Example` records `name`, `args`,
 ```console
 axon expand file.intent          # expand to .synapse
 axon expand file.intent --no-llm # templates only
+axon expand file.intent --no-templates # model only
 ```
 
 The expander tries templates first. If no template
@@ -296,13 +297,24 @@ names must be unique across modules.
 
 ## LLM Expansion
 
-For capabilities that do not match any built-in
-template, the expander calls the `claude` CLI with a
-structured prompt containing:
+The default provider calls the local `claude` CLI. Rust callers can pass
+an `intent::provider::Generation` to `intent::expander::expand_with` or
+`axon::build::expand_intent_file_with` to select templates independently
+of the provider. Use `intent::provider::Fixture` for a fixed sequence
+of offline responses. All providers receive the same versioned prompts
+and their responses go through the same checks.
+
+Each capability prompt includes
 
 - The full Synapse language specification
 - The capability's name, inputs, output, and intent
+- Its inline examples and examples for pipelines that call it
+- The public signatures and values of resolved APIs
 - Rules for valid Synapse syntax
+
+Inline examples are visible to the provider. Keep hidden cases outside
+the Intent source. Axon does not append `examples.toml` or test results
+to the prompt.
 
 Cortex checks each generated function against its declared
 name, ordered parameters and return type. Invalid responses
@@ -312,7 +324,7 @@ templates, generated helpers and pipelines.
 
 ### Application Expansion
 
-Applications require the `claude` CLI. The expander generates
+Applications require a provider. The expander generates
 each `new module` first, in declaration order. Each module
 must export at least one `pub` function and omit `main`.
 Cortex checks calls against the APIs of resolved dependencies
