@@ -4,6 +4,9 @@
 //! Parses `.intent` files and expands them to `.synapse` source
 //! via template matching or LLM-assisted code generation.
 
+/// Compiler release used to identify previously checked programs.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Abstract syntax tree for intent programs.
 pub mod ast;
 /// Error types for intent processing.

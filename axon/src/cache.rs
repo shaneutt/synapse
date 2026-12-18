@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use intent::llm::ExpandedApplication;
+use intent::{llm::ExpandedApplication, provider::Generation};
 use sha2::{Digest, Sha256};
 
 use crate::project::ProjectConfig;
@@ -23,6 +23,9 @@ const MANIFEST_FILE: &str = "manifest.toml";
 /// Subdirectory for cached intent expansions.
 const EXPANDED_DIR: &str = "expanded";
 
+/// Last successful suite for each entry, reserved for explicit replay.
+const PASSED_DIR: &str = "passed";
+
 // ---------------------------------------------------------------------------
 // Manifest
 // ---------------------------------------------------------------------------
@@ -36,11 +39,24 @@ const EXPANDED_DIR: &str = "expanded";
 /// let m = CacheManifest::default();
 /// assert!(m.files.is_empty());
 /// ```
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CacheManifest {
     /// Active entry of this successful build, including its directory.
     #[serde(default)]
     pub entry: String,
+    /// Project identity, also used to generate Cargo packages.
+    #[serde(default)]
+    pub project: String,
+    /// Compiler releases used for this snapshot.
+    #[serde(default)]
+    pub compiler: String,
+    /// Whether template matching was allowed.
+    #[serde(default)]
+    pub templates: bool,
+    /// Enabled model provider, if any.
+    pub provider: Option<String>,
+    /// Requested model identifier, if pinned.
+    pub model: Option<String>,
     /// Project version recorded at the start of compilation.
     #[serde(default)]
     pub version: String,
@@ -76,12 +92,31 @@ pub struct CacheManifest {
     pub output: OutputHashes,
 }
 
+/// Compiler releases are independent of project, template and prompt versions.
+fn compiler_version() -> String {
+    format!(
+        "axon {} cortex {} intent {}",
+        env!("CARGO_PKG_VERSION"),
+        cortex::VERSION,
+        intent::VERSION
+    )
+}
+
 impl CacheManifest {
     /// Start a new build record with the exact entry bytes being compiled.
-    pub(crate) fn new(config: &ProjectConfig, source: &str, use_llm: bool) -> Self {
+    pub(crate) fn new(config: &ProjectConfig, source: &str, generation: &Generation<'_>) -> Self {
+        let use_llm = generation.provider.is_some();
         let mut record = Self {
             entry: config.build.entry.clone(),
             version: config.project.version.clone(),
+            project: config.project.name.clone(),
+            compiler: compiler_version(),
+            templates: generation.templates,
+            provider: generation.provider.as_ref().map(|provider| provider.name().to_owned()),
+            model: generation
+                .provider
+                .as_ref()
+                .and_then(|provider| provider.model().map(str::to_owned)),
             use_llm,
             rustc_args: cortex::NATIVE_RUSTC_ARGS.iter().copied().map(String::from).collect(),
             ..Self::default()
@@ -107,8 +142,12 @@ impl CacheManifest {
 /// let o = OutputHashes::default();
 /// assert!(o.rust.is_empty());
 /// ```
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OutputHashes {
+    /// SHA-256 of the checked expansion used for this compilation.
+    #[serde(default)]
+    pub expansion: String,
+
     /// SHA-256 of the emitted `.rs` file.
     #[serde(default)]
     pub rust: String,
@@ -271,6 +310,15 @@ pub(crate) fn matches_build(dir: &Path, config: &ProjectConfig, mode: Option<boo
         && record.rustc_args == cortex::NATIVE_RUSTC_ARGS
         && record.entry == config.build.entry
         && record.version == config.project.version
+        && record.project == config.project.name
+        && (!is_intent
+            || (record.templates
+                && record.model.is_none()
+                && record.provider.as_deref() == record.use_llm.then_some("claude")))
+        && record.compiler == compiler_version()
+        && (!is_intent
+            || hash_file(&expanded_path(dir, &record.entry, EXPANDED_DIR))
+                .is_ok_and(|actual| actual == record.output.expansion))
         && (!is_intent || record.intent_revision == intent::templates::VERSION)
         && (!is_intent || !record.use_llm || record.prompt_version == intent::prompt::VERSION)
         && (!is_intent || mode.is_none_or(|use_llm| use_llm == record.use_llm))
@@ -289,54 +337,137 @@ pub(crate) fn matches_build(dir: &Path, config: &ProjectConfig, mode: Option<boo
 // Intent expansion cache
 // ---------------------------------------------------------------------------
 
-/// Main source and its generated dependencies form one indivisible cache entry.
+/// Invalidate automatic hits while retaining successful suites for replay.
+pub(crate) fn forget_build(dir: &Path) -> std::io::Result<()> {
+    if let Err(error) = fs::remove_dir_all(cache_dir(dir).join(EXPANDED_DIR)) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error);
+        }
+    }
+    remove_record(&manifest_path(dir))
+}
+
+/// A failed fresh generation must not fall back to an older automatic hit.
+pub(crate) fn forget_expansion(dir: &Path, entry: &str) -> std::io::Result<()> {
+    remove_record(&expanded_path(dir, entry, EXPANDED_DIR))
+}
+
+/// Missing records are already invalidated.
+fn remove_record(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// A passing suite is evidence for the exact snapshot stored alongside it.
+/// The entry hash covers inline examples. Never store fixture environment values.
 #[derive(serde::Deserialize, serde::Serialize)]
-struct Expansion<S, M> {
-    /// Digest of the exact inputs used by expansion.
-    fingerprint: S,
+pub(crate) struct Passed {
+    /// Number of invocations that completed successfully.
+    pub(crate) count: usize,
+    /// Digest of the project cases, including seeds and environment overrides.
+    pub(crate) examples_toml: Option<String>,
+    /// Resolved Cargo graph for the offline test executable, when present.
+    pub(crate) cargo_lock: Option<String>,
+}
+
+/// Main source, generated dependencies and any test evidence commit atomically.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Expansion<S, M, I> {
+    /// Project snapshot or source digest for standalone calls.
+    inputs: I,
     /// Expanded entry point.
     main: S,
     /// Generated Synapse sources keyed by module name.
     modules: M,
+    /// Present only after a complete successful suite.
+    passed: Option<Passed>,
 }
 
 /// Full entry paths disambiguate equal filenames in different directories.
-fn expanded_path(dir: &Path, entry: &str) -> PathBuf {
+fn expanded_path(dir: &Path, entry: &str, category: &str) -> PathBuf {
     cache_dir(dir)
-        .join(EXPANDED_DIR)
+        .join(category)
         .join(format!("{}.toml", hash_string(entry)))
 }
 
-/// Restores the complete expansion independently of the build manifest.
-pub(crate) fn cached_application(dir: &Path, entry: &str, fingerprint: &str) -> Option<ExpandedApplication> {
-    let text = fs::read_to_string(expanded_path(dir, entry)).ok()?;
-    let cached: Expansion<String, HashMap<String, String>> = toml::from_str(&text).ok()?;
-    (cached.fingerprint == fingerprint).then_some(ExpandedApplication {
-        main_synapse: cached.main,
-        modules: cached.modules,
-    })
+/// On disk the entry and every generated file are owned by the same record.
+type SavedExpansion<I> = Expansion<String, HashMap<String, String>, I>;
+
+/// Verify the entire original payload before interpreting any fields.
+fn load_expansion<I: serde::de::DeserializeOwned>(path: &Path) -> Option<(SavedExpansion<I>, String)> {
+    let text = fs::read_to_string(path).ok()?;
+    let (header, payload) = text.split_once('\n')?;
+    if header.strip_prefix("# sha256 ")? != hash_string(payload) {
+        return None;
+    }
+    Some((toml::from_str(payload).ok()?, hash_string(&text)))
 }
 
-/// Store a complete expansion without certifying a new binary.
-pub(crate) fn store_application(
+/// Keep a passing record separate so a failed regeneration can never overwrite it.
+fn save_record(
     dir: &Path,
     entry: &str,
-    fingerprint: &str,
-    app: &ExpandedApplication,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = expanded_path(dir, entry);
-    fs::create_dir_all(cache_dir(dir).join(EXPANDED_DIR))?;
-    let record = Expansion {
-        fingerprint,
-        main: app.main_synapse.as_str(),
-        modules: &app.modules,
-    };
-    write_record(&path, &toml::to_string(&record)?)
+    inputs: impl serde::Serialize,
+    main: &str,
+    modules: &HashMap<String, String>,
+    passed: Option<Passed>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let category = if passed.is_some() { PASSED_DIR } else { EXPANDED_DIR };
+    let modules = modules.iter().collect::<BTreeMap<_, _>>();
+    let payload = toml::to_string(&Expansion {
+        inputs,
+        main,
+        modules,
+        passed,
+    })?;
+    let text = format!("# sha256 {}\n{payload}", hash_string(&payload));
+    fs::create_dir_all(cache_dir(dir).join(category))?;
+    write_record(&expanded_path(dir, entry, category), &text)?;
+    Ok(hash_string(&text))
+}
+
+/// Automatic reuse requires identical inputs. Replay selects historical code
+/// for this entry only and never lends the old result to the current suite.
+pub(crate) fn cached_application(
+    dir: &Path,
+    current: &CacheManifest,
+    replay: bool,
+) -> Option<(ExpandedApplication, String)> {
+    let category = if replay { PASSED_DIR } else { EXPANDED_DIR };
+    let path = expanded_path(dir, &current.entry, category);
+    let (cached, hash) = load_expansion::<CacheManifest>(&path)?;
+    if cached.inputs.entry != current.entry
+        || cached.passed.is_some() != replay
+        || (!replay && cached.inputs != *current)
+    {
+        return None;
+    }
+    Some((
+        ExpandedApplication {
+            main_synapse: cached.main,
+            modules: cached.modules,
+        },
+        hash,
+    ))
+}
+
+/// Save the snapshot in memory, never a later read of mutable files or cache entries.
+pub(crate) fn store_application(
+    dir: &Path,
+    inputs: &CacheManifest,
+    main: &str,
+    modules: &HashMap<String, String>,
+    passed: Option<Passed>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    save_record(dir, &inputs.entry, inputs, main, modules, passed)
 }
 
 /// Returns a standalone expansion saved for the supplied source hash.
 pub fn load_cached_expansion(dir: &Path, intent_entry: &str, current_hash: &str) -> Option<String> {
-    cached_application(dir, intent_entry, current_hash).map(|app| app.main_synapse)
+    let (cached, _) = load_expansion::<String>(&expanded_path(dir, intent_entry, EXPANDED_DIR))?;
+    (cached.inputs == current_hash).then_some(cached.main)
 }
 
 /// Stores a standalone expansion for the current entry file.
@@ -363,11 +494,8 @@ pub fn load_cached_expansion(dir: &Path, intent_entry: &str, current_hash: &str)
 /// ```
 pub fn save_expansion(dir: &Path, intent_entry: &str, synapse_source: &str) -> Result<(), Box<dyn std::error::Error>> {
     let digest = hash_file(&dir.join(intent_entry))?;
-    let app = ExpandedApplication {
-        main_synapse: synapse_source.to_owned(),
-        modules: HashMap::new(),
-    };
-    store_application(dir, intent_entry, &digest, &app)
+    save_record(dir, intent_entry, digest, synapse_source, &HashMap::new(), None)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +505,8 @@ pub fn save_expansion(dir: &Path, intent_entry: &str, synapse_source: &str) -> R
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use intent::provider::Claude;
 
     use super::*;
 
@@ -495,7 +625,9 @@ mod tests {
             fs::write(root.join(entry), "source").unwrap();
             let binary = crate::build::binary_path(&root, "demo");
             fs::create_dir_all(binary.parent().unwrap()).unwrap();
-            let mut manifest = CacheManifest::new(&config, "source", true);
+            let mut manifest =
+                CacheManifest::new(&config, "source", &Generation::new(true, Some(&mut Claude::default())));
+            manifest.output.expansion = store_application(&root, &manifest, "source", &HashMap::new(), None).unwrap();
             manifest.output.binary_path = binary.display().to_string();
             manifest.output.binary = hash_string("binary");
             manifest.files.insert("lib.synapse".into(), hash_string("library"));
@@ -540,14 +672,13 @@ mod tests {
         let source =
             "module math:\n  capability main:\n    input: Int n\n    output: Int\n    intent: factorial plus one";
         fs::write(root.join(entry), source).unwrap();
-        let mut old = CacheManifest::new(&config, source, false);
+        let mut old = CacheManifest::new(&config, source, &Generation::new(true, None));
         old.intent_revision = 0;
         let expanded = ExpandedApplication {
             main_synapse: "function main(Int n) -> Int\n  returns 1".into(),
             modules: HashMap::new(),
         };
-        let fingerprint = hash_string(&toml::to_string(&old).unwrap());
-        store_application(&root, entry, &fingerprint, &expanded).unwrap();
+        old.output.expansion = store_application(&root, &old, &expanded.main_synapse, &expanded.modules, None).unwrap();
         let binary = crate::build::binary_path(&root, "demo");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         fs::write(&binary, "old binary").unwrap();
@@ -561,6 +692,7 @@ mod tests {
 
         old.intent_revision = intent::templates::VERSION;
         old.use_llm = true;
+        old.provider = Some("claude".into());
         save_manifest(&root, &old).unwrap();
         assert!(!is_up_to_date(&root, &config), "build predates prompt versioning");
         old.prompt_version = intent::prompt::VERSION;
@@ -576,12 +708,26 @@ mod tests {
             modules: [("lib".to_owned(), "source".to_owned())].into(),
         };
         let root = dir.path();
-        store_application(root, "a/main.intent", "input", &app).unwrap();
-        store_application(root, "b/main.intent", "other", &app).unwrap();
+        let mut inputs = CacheManifest {
+            entry: "a/main.intent".into(),
+            ..CacheManifest::default()
+        };
+        let hash = store_application(root, &inputs, &app.main_synapse, &app.modules, None).unwrap();
+        let path = expanded_path(root, &inputs.entry, EXPANDED_DIR);
+        assert_eq!(hash, hash_file(&path).unwrap());
         assert!(load_manifest(root).is_none());
-        assert_eq!(cached_application(root, "a/main.intent", "input"), Some(app));
-        assert!(cached_application(root, "b/main.intent", "input").is_none());
-        fs::write(expanded_path(root, "a/main.intent"), "incomplete").unwrap();
-        assert!(cached_application(root, "a/main.intent", "input").is_none());
+        assert_eq!(cached_application(root, &inputs, false).unwrap().0, app);
+        assert!(cached_application(root, &inputs, true).is_none());
+        inputs.entry = "b/main.intent".into();
+        assert!(cached_application(root, &inputs, false).is_none());
+        inputs.entry = "a/main.intent".into();
+        inputs.compiler = "different".into();
+        assert!(cached_application(root, &inputs, false).is_none());
+        inputs.compiler.clear();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace("source", "changed")).unwrap();
+        assert!(cached_application(root, &inputs, false).is_none());
+        fs::write(path, "incomplete").unwrap();
+        assert!(cached_application(root, &inputs, false).is_none());
     }
 }

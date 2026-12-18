@@ -56,6 +56,18 @@ enum Cmd {
         /// Disable LLM fallback for intent expansion.
         #[arg(long)]
         no_llm: bool,
+        /// Request a specific Claude model.
+        #[arg(long, conflicts_with = "no_llm")]
+        model: Option<String>,
+        /// Skip template matching.
+        #[arg(long)]
+        no_templates: bool,
+        /// Always generate a new candidate.
+        #[arg(long)]
+        fresh: bool,
+        /// Recheck and run the last passing expansion without generating code.
+        #[arg(long, conflicts_with_all = ["fresh", "model", "no_llm", "no_templates"])]
+        replay: bool,
     },
     /// Expand a `.intent` file to `.synapse` source.
     Expand {
@@ -124,10 +136,25 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             let config = project::load_config(&dir)?;
             build::check_only(&dir, &config, !no_llm)
         },
-        Cmd::Test { no_llm } => {
+        Cmd::Test {
+            no_llm,
+            model,
+            no_templates,
+            fresh,
+            replay,
+        } => {
             let dir = std::env::current_dir()?;
             let config = project::load_config(&dir)?;
-            let count = build::test(&dir, &config, !no_llm)?;
+            let mode = if replay {
+                build::TestMode::Replay
+            } else if fresh {
+                build::TestMode::Fresh
+            } else {
+                build::TestMode::Cached
+            };
+            let mut provider = Claude { model };
+            let mut generation = Generation::new(!no_templates, (!no_llm && !replay).then_some(&mut provider));
+            let count = build::test_with(&dir, &config, &mut generation, mode)?;
             let suffix = if count == 1 { "" } else { "s" };
             eprintln!("{count} example{suffix} passed");
             Ok(())

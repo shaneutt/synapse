@@ -118,7 +118,7 @@ when an earlier model expansion is cached.
 axon check
 ```
 
-### `axon test [--no-llm]`
+### `axon test [options]`
 
 Run the [typed examples](intent.md#typed-examples) in a project's
 `.intent` module entry. Axon checks the expansion as it does for
@@ -143,7 +143,39 @@ axon test --no-llm
 
 The example checks two calls to `keep_positive` and two calls to
 `double_then_count`. Omit `--no-llm` to allow model fallback.
-Both modes can reuse a matching cached expansion.
+Both modes can reuse a matching checked expansion. A cache hit
+still compiles a temporary binary and runs every example.
+
+| Flag | Description |
+|------|-------------|
+| `--no-llm` | Allow templates only. Applications are rejected |
+| `--no-templates` | Bypass template matching |
+| `--model <id>` | Request a specific Claude model. Conflicts with `--no-llm` |
+| `--fresh` | Discard the checked expansion for this entry and generate again |
+| `--replay` | Load the last passing expansion without a model. Use alone |
+
+#### Replay a passing expansion
+
+Try these commands with the module above.
+
+```console
+axon test --no-llm --fresh
+axon test --no-llm
+axon test --replay
+```
+
+Axon reports a fresh expansion, a cache hit and a replay respectively.
+After a successful test, try editing an expected value and repeating
+the replay. Axon checks the saved code and generated modules against
+the current declarations and dependencies and runs the current cases.
+If the code is incompatible or the expectations have changed, replay
+can fail. Missing or damaged replay data produces an error. Replay
+never calls a model or updates the saved result.
+
+A new passing test replaces the replay record for that entry.
+A failed attempt leaves it available. A candidate that type-checks
+but fails tests can still be reused for checking or testing.
+Use `--fresh` to request another candidate.
 
 #### Filter properties
 
@@ -274,16 +306,35 @@ inside the project directory. The cache stores:
 
 - SHA-256 hashes of source files and output artifacts
   in `manifest.toml`
-- Cached intent expansions in `expanded/`
+- Checked Intent expansions in `expanded/`
+- Last passing expansions and test evidence in `passed/`, used only
+  by `axon test --replay`
 
 Axon skips a native build when the selected entry, project
 identity, expansion mode, source files, import resolution and
 executable still match the last successful build. Projects
 using Rust crates defer dependency checks to Cargo.
 
-Expansion records include the full entry path, inputs and all
-generated modules. A change to the Intent expansion rules invalidates
-older Intent expansions and binaries. The first rebuild may call the
-model again. A check can populate the expansion cache.
+Expansion records contain the full entry path, exact generated code,
+source and import digests, project settings, compiler releases,
+template and prompt versions, enabled routes and any requested model ID.
+The new format invalidates older records and the first rebuild may call
+the model again. Use `--fresh` if an unpinned
+provider default changes. A check can populate the expansion cache.
+
+Passing records also bind the test count to the entry with its inline
+examples, the digest of any `examples.toml`, the emitted Rust and
+executable hashes and the Cargo lockfile digest when applicable.
+Cargo rebuilds the test executable offline against current dependencies,
+including local path crates. Axon never skips tests based on a past pass.
+Checksums detect corruption. Keep the cache private and use only trusted
+projects because the records contain runnable source.
+
 Only a successful build updates the binary manifest. Use
-`--force` to clear both caches before building.
+`--force` to clear the build manifest and automatic expansions before
+building. This preserves replay records. Remove `.synapse-cache/`
+to discard saved expansions and results altogether.
+
+Rust callers constructing `CacheManifest` or `OutputHashes` directly
+can use `..Default::default()` for new fields. A record missing
+compiler or expansion identity will require a rebuild.

@@ -136,6 +136,7 @@ pub(super) fn run(
     program: &TypedProgram,
     cases: &[Example],
     filters: &[Filter],
+    output: &mut crate::cache::OutputHashes,
 ) -> Result<usize, Box<dyn Error>> {
     let calls: Vec<_> = cases
         .iter()
@@ -150,8 +151,11 @@ pub(super) fn run(
     let source = scratch.path().join("examples.rs");
     let binary = scratch.path().join(format!("examples{}", std::env::consts::EXE_SUFFIX));
     let log = scratch.path().join("stderr");
-    fs::write(&source, harness(program, &calls)?)?;
+    let rust = harness(program, &calls)?;
+    output.rust = crate::cache::hash_string(&rust);
+    fs::write(&source, rust)?;
     super::compile_native(&source, &binary)?;
+    output.binary = crate::cache::hash_file(&binary)?;
 
     let mut failures = Vec::new();
     for (index, call) in calls.iter().enumerate() {

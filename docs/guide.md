@@ -182,6 +182,8 @@ weather-project/
       weather                 # compiled binary
   .synapse-cache/
     manifest.toml             # hashes for incremental builds
+    expanded/                 # checked expansions
+    passed/                   # last passing expansion per tested entry
 ```
 
 Each intermediate is inspectable:
@@ -203,3 +205,12 @@ app.intent
 Three transformations. Every step deterministic except
 the LLM call, which is cached (same input produces
 same output on cache hit, skipping the LLM entirely).
+
+## Replay a tested program
+
+After adding [application cases](cli.md#application-cases) or
+[typed examples](intent.md#typed-examples), run `axon test`.
+A successful run saves the checked expansion and generated modules.
+Use `axon test --fresh` to try another expansion. If it fails,
+`axon test --replay` can still run the last passing expansion
+against today's examples and dependencies without a model.

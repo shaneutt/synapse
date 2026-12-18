@@ -14,6 +14,9 @@ use sha2::{Digest as _, Sha256};
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Suite {
+    /// Digest the file as read, without retaining a second copy of fixture data.
+    #[serde(skip)]
+    pub(super) sha256: Option<String>,
     /// Complete invocations of the application wrapper.
     pub(super) application: Vec<Application>,
     /// Executable properties for module functions.
@@ -24,7 +27,12 @@ impl Suite {
     /// Fail malformed or inapplicable cases before generating a candidate.
     pub(super) fn load(dir: &Path, entry: &str, program: &IntentProgram) -> Result<Self, Box<dyn Error>> {
         let suite: Self = match fs::read_to_string(dir.join("examples.toml")) {
-            Ok(text) => toml::from_str(&text).map_err(|err| format!("invalid examples.toml: {}", err.message()))?,
+            Ok(text) => {
+                let mut suite: Self =
+                    toml::from_str(&text).map_err(|err| format!("invalid examples.toml: {}", err.message()))?;
+                suite.sha256 = Some(crate::cache::hash_string(&text));
+                suite
+            },
             Err(err) if err.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(err) => return Err(format!("cannot read examples.toml: {err}").into()),
         };

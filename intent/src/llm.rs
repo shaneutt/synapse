@@ -157,7 +157,7 @@ pub fn expand_application(app: &Application, apis: &HashMap<String, ModuleApi>) 
 /// ```
 pub fn validate_application_output(app: &Application, typed: &TypedProgram) -> Result<(), IntentError> {
     check_imports(app, typed)?;
-    require_signature(&app.name, typed, "main", prompt::main_parameters(app), "Int")
+    require_signature(&app.name, typed, "main", prompt::main_parameters(app), Some("Int"))
 }
 
 /// Extracts an API for a generated module after type checking it with its dependencies.
@@ -257,7 +257,7 @@ pub(crate) fn generate_capability(
                 &typed,
                 &cap.name,
                 params,
-                cap.output.as_deref().unwrap_or("Int"),
+                Some(cap.output.as_deref().unwrap_or("Int")),
             )?;
             Ok(typed)
         },
@@ -349,12 +349,12 @@ fn check_imports(app: &Application, typed: &TypedProgram) -> Result<(), IntentEr
 }
 
 /// Checks parameter names too, since swapping same-typed arguments silently changes behavior.
-fn require_signature<'a>(
+pub(crate) fn require_signature<'a>(
     owner: &str,
     typed: &TypedProgram,
     name: &str,
     mut parameters: impl Iterator<Item = (&'a str, &'a str)>,
-    result: &str,
+    result: Option<&str>,
 ) -> Result<(), IntentError> {
     let func = typed
         .declarations
@@ -369,7 +369,7 @@ fn require_signature<'a>(
             .next()
             .is_some_and(|(ty, binding)| p.name == binding && p.ty.to_string() == ty)
     }) && parameters.next().is_none();
-    if !matches || func.return_type.to_string() != result {
+    if !matches || result.is_some_and(|ty| func.return_type.to_string() != ty) {
         return Err(invalid(owner, format!("signature mismatch for '{name}'")));
     }
     Ok(())

@@ -4,6 +4,9 @@
 //! Provides lexing, parsing, type-checking, and Rust code emission
 //! for the Synapse programming language.
 
+/// Compiler release used to identify previously checked programs.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Abstract syntax tree for parsed Synapse programs.
 pub mod ast;
 /// Type checker: validates types and produces a typed AST.

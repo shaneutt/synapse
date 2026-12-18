@@ -272,7 +272,7 @@ determines the return type, which defaults to `Int` when omitted.
 Before generation, Intent checks each call's name, argument count,
 argument types and result type. The same inputs cannot have two
 different expected results. Diagnostics identify the line and column
-of the invalid example. Use [`axon test`](cli.md#axon-test---no-llm)
+of the invalid example. Use [`axon test`](cli.md#axon-test-options)
 to run examples against the compiled code. Static checks do not execute
 examples. Application `properties:` remain prose.
 

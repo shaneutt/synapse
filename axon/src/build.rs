@@ -99,7 +99,7 @@ fn create_target_dirs(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 /// - `target/rust/src/main.rs`: emitted Rust for the entry file
 /// - `target/bin/<project-name>`: compiled binary
 ///
-/// When `force` is true, the cache is cleared before building.
+/// A forced build discards automatic cache entries and preserves replay records.
 /// Otherwise, the build is skipped if all hashes match and the
 /// binary still matches the last successful build. Cargo projects
 /// always involve Cargo so local dependency changes take effect.
@@ -127,7 +127,7 @@ pub fn build(dir: &Path, config: &ProjectConfig, use_llm: bool, force: bool) -> 
         return Err("project name must be a single filename".into());
     }
     if force {
-        cache::clear_cache(dir)?;
+        cache::forget_build(dir)?;
     } else if cache::matches_build(dir, config, Some(use_llm)) {
         eprintln!("up to date");
         return Ok(());
@@ -418,19 +418,106 @@ pub fn check_only(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<(
 /// Returns an error for absent examples, failed preparation or compilation,
 /// a mismatched result, an abnormal exit or a timeout.
 pub fn test(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<usize, Box<dyn std::error::Error>> {
-    let mut prepared = prepare_for(dir, config, use_llm, Purpose::Test)?;
-    if prepared.entry.app_meta.is_some() {
+    let mut claude = Claude::default();
+    test_with(
+        dir,
+        config,
+        &mut Generation::new(true, use_llm.then_some(&mut claude)),
+        TestMode::Cached,
+    )
+}
+
+/// Which expansion to check and run against the current examples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestMode {
+    /// Reuse a matching checked expansion or generate one.
+    Cached,
+    /// Discard the automatic entry before generating a new expansion.
+    Fresh,
+    /// Recheck the last passing expansion without any generation or cache writes.
+    Replay,
+}
+
+/// Run the current examples with explicit generation and cache settings.
+/// Replay ignores generation settings and never calls a provider.
+///
+/// ```
+/// # use axon::{build::{test_with, TestMode}, project::{load_config, scaffold}};
+/// # use intent::provider::{Fixture, Generation};
+/// # let tmp = tempfile::tempdir()?;
+/// let root = tmp.path().join("demo");
+/// scaffold(&root)?;
+/// let mut config = load_config(&root)?;
+/// config.build.entry = "src/main.intent".into();
+/// std::fs::write(
+///     root.join(&config.build.entry),
+///     "application demo:\n  intent: return seven",
+/// )?;
+/// std::fs::write(
+///     root.join("examples.toml"),
+///     "[[application]]\nstdout=\"7\\n\"\nstderr=''\nstatus=0",
+/// )?;
+/// let mut fixture = Fixture::new(["function main() -> Int\n  returns 7"]);
+/// let mut generation = Generation::new(false, Some(&mut fixture));
+/// assert_eq!(
+///     test_with(&root, &config, &mut generation, TestMode::Fresh)?,
+///     1
+/// );
+/// assert_eq!(
+///     test_with(
+///         &root,
+///         &config,
+///         &mut Generation::new(false, None),
+///         TestMode::Replay
+///     )?,
+///     1
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns the same errors as [`test()`], or an error when replay has no
+/// intact passing record for this entry.
+pub fn test_with(
+    dir: &Path,
+    config: &ProjectConfig,
+    generation: &mut Generation<'_>,
+    mode: TestMode,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut prepared = prepare_for(dir, config, generation, Purpose::Test(mode))?;
+    let mut cargo_lock = None;
+    let count = if prepared.entry.app_meta.is_some() {
         let scratch = tempfile::tempdir()?;
         let binary = compile_entry(dir, config, &mut prepared, Some(scratch.path()))?;
-        examples::run_application(dir, scratch.path(), &binary.0, &prepared.suite.application)
+        prepared.manifest.output.binary = cache::hash_file(&binary.0)?;
+        if prepared.manifest.uses_cargo {
+            cargo_lock = Some(cache::hash_file(&scratch.path().join("target/rust/Cargo.lock"))?);
+        }
+        examples::run_application(dir, scratch.path(), &binary.0, &prepared.suite.application)?
     } else {
         examples::run(
             &config.build.entry,
             &prepared.typed,
             &prepared.cases,
             &prepared.suite.filter,
-        )
+            &mut prepared.manifest.output,
+        )?
+    };
+    if mode != TestMode::Replay {
+        cache::store_application(
+            dir,
+            &prepared.manifest,
+            &prepared.entry.synapse_source,
+            &prepared.entry.generated_modules,
+            Some(cache::Passed {
+                count,
+                examples_toml: prepared.suite.sha256,
+                cargo_lock,
+            }),
+        )?;
     }
+    Ok(count)
 }
 
 /// Tests need visible cases from the same source snapshot as the expansion.
@@ -439,7 +526,7 @@ enum Purpose {
     /// Check or build, regardless of example coverage.
     Compile,
     /// Require cases before asking a model for code.
-    Test,
+    Test(TestMode),
 }
 
 /// Checked sources and their input digests travel together until compilation succeeds.
@@ -460,23 +547,30 @@ struct Prepared {
 
 /// Static checks and builds accept projects without examples.
 fn prepare(dir: &Path, config: &ProjectConfig, use_llm: bool) -> Result<Prepared, Box<dyn std::error::Error>> {
-    prepare_for(dir, config, use_llm, Purpose::Compile)
+    let mut claude = Claude::default();
+    prepare_for(
+        dir,
+        config,
+        &mut Generation::new(true, use_llm.then_some(&mut claude)),
+        Purpose::Compile,
+    )
 }
 
 /// Resolve dependencies and type-check the same snapshot for every command.
 fn prepare_for(
     dir: &Path,
     config: &ProjectConfig,
-    use_llm: bool,
+    generation: &mut Generation<'_>,
     purpose: Purpose,
 ) -> Result<Prepared, Box<dyn std::error::Error>> {
     let entry = &config.build.entry;
     let path = dir.join(entry);
     let source = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut manifest = CacheManifest::new(config, &source, use_llm);
+    let mut manifest = CacheManifest::new(config, &source, generation);
+    let replay = matches!(purpose, Purpose::Test(TestMode::Replay));
     let mut modules = Modules::default();
     if !entry.ends_with(".intent") {
-        if matches!(purpose, Purpose::Test) {
+        if matches!(purpose, Purpose::Test(_)) {
             return Err(format!("{entry}: no examples found, select an .intent entry").into());
         }
         let program = cortex::parser::parse(&cortex::lexer::lex(&source)?)?;
@@ -498,17 +592,16 @@ fn prepare_for(
         });
     }
 
-    let program = parse_intent(&source, use_llm)?;
+    let program = parse_intent(&source, replay || generation.provider.is_some())?;
     let application = program.applications.first();
     let suite = match purpose {
         Purpose::Compile => suite::Suite::default(),
-        Purpose::Test => suite::Suite::load(dir, entry, &program)?,
+        Purpose::Test(_) => suite::Suite::load(dir, entry, &program)?,
     };
     let caps = application.map_or(&[][..], |app| app.capabilities.as_slice());
     modules.capabilities(dir, caps, &mut manifest)?;
     let rust_crates = extract_rust_crate_specs(caps);
     manifest.uses_cargo = !rust_crates.is_empty();
-    let fingerprint = cache::hash_string(&toml::to_string(&manifest)?);
     let stem = entry_stem(config);
     let generated = caps.iter().filter(|cap| cap.kind == CapabilityKind::NewModule);
     if generated
@@ -517,21 +610,43 @@ fn prepare_for(
     {
         return Err("generated module conflicts with an existing source".into());
     }
-    let cached = cache::cached_application(dir, entry, &fingerprint).filter(|app| {
-        app.modules.len() == generated.clone().count()
-            && generated.clone().all(|cap| app.modules.contains_key(&cap.name))
-    });
-    let (expanded, typed) = if let Some(cached) = cached {
+    let cached = if matches!(purpose, Purpose::Test(TestMode::Fresh)) {
+        cache::forget_expansion(dir, entry)?;
+        None
+    } else {
+        cache::cached_application(dir, &manifest, replay)
+    };
+    let (expanded, typed) = if let Some((cached, digest)) = cached {
+        if replay {
+            eprintln!("replaying saved expansion against current inputs and examples");
+        } else if matches!(purpose, Purpose::Test(_)) {
+            eprintln!("expansion cache hit");
+        }
+        if cached.modules.len() != generated.clone().count()
+            || generated.clone().any(|cap| !cached.modules.contains_key(&cap.name))
+        {
+            return Err("saved modules do not match the current application".into());
+        }
         modules.generated(&cached.modules, caps)?;
         let typed = cortex::compile_check_with_modules(&cached.main_synapse, &modules.apis)?;
         if let Some(app) = application {
             intent::llm::validate_application_output(app, &typed)?;
+        } else {
+            intent::expander::validate_module_output(&program, &typed)?;
         }
+        manifest.output.expansion = digest;
         (cached, typed)
     } else {
-        let (expanded, typed) = intent::expander::expand_checked(&program, use_llm, &modules.apis)?;
+        if replay {
+            return Err(format!("{entry}: no intact passing expansion to replay").into());
+        }
+        if matches!(purpose, Purpose::Test(_)) {
+            eprintln!("fresh expansion");
+        }
+        let (expanded, typed) = intent::expander::expand_with(&program, &modules.apis, generation)?;
         modules.generated(&expanded.modules, caps)?;
-        cache::store_application(dir, entry, &fingerprint, &expanded)?;
+        manifest.output.expansion =
+            cache::store_application(dir, &manifest, &expanded.main_synapse, &expanded.modules, None)?;
         (expanded, typed)
     };
     let app_meta = application.map(to_app_meta);
@@ -539,7 +654,7 @@ fn prepare_for(
         suite,
         cases: match purpose {
             Purpose::Compile => Vec::new(),
-            Purpose::Test => examples::collect(program.modules),
+            Purpose::Test(_) => examples::collect(program.modules),
         },
         entry: ResolvedEntry {
             synapse_source: expanded.main_synapse,
@@ -895,12 +1010,13 @@ mod tests {
             result.typed,
             cortex::compile_check(&result.entry.synapse_source).unwrap()
         );
-        let digest = cache::hash_string(&toml::to_string(&result.manifest).unwrap());
+        let mut inputs = result.manifest;
+        inputs.output = cache::OutputHashes::default();
         let invalid = ExpandedApplication {
             main_synapse: "value x = undefined".to_owned(),
             modules: HashMap::new(),
         };
-        cache::store_application(&root, &config.build.entry, &digest, &invalid).unwrap();
+        cache::store_application(&root, &inputs, &invalid.main_synapse, &invalid.modules, None).unwrap();
         assert!(prepare(&root, &config, false).is_err());
         assert!(cache::load_manifest(&root).is_none());
     }

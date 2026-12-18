@@ -71,6 +71,16 @@ impl Project {
         assert_eq!(result.stdout, stdout);
     }
 
+    /// Verify the chosen expansion route as well as the test result.
+    fn expect_test(&self, args: &[&str], success: bool, message: &str) {
+        let result = self.axon(args);
+        assert_eq!(result.status.success(), success, "{args:?}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(message),
+            "{args:?}: {result:?}"
+        );
+    }
+
     /// Checks whether a path exists in the project.
     fn exists(&self, path: &str) -> bool {
         self.0.path().join(path).exists()
@@ -155,6 +165,160 @@ fn templates_and_pipelines_run_without_main_in_one_temporary_binary() -> std::io
     assert!(errors.contains("actual 3"), "{errors}");
     assert!(!project.exists("target"));
     assert!(!project.exists("claude.log"));
+    Ok(())
+}
+
+#[test]
+fn only_complete_passes_are_replayable_across_failed_regeneration_and_force() -> std::io::Result<()> {
+    let project = Project::new("main.intent");
+    project.write(
+        "main.intent",
+        include_str!("../../examples/intent/applications/app_math_module.intent"),
+    );
+    project.write("module.response", "pub function calculate() -> Int\n  returns 42");
+    project.write(
+        "main.response",
+        "import calculator\nfunction main() -> Int\n  returns calculator.calculate()",
+    );
+    let cases = "[[application]]\nstdout=\"42\\n\"\nstderr=''\nstatus=0\nenv={TOKEN='fixture-secret'}";
+    project.write("examples.toml", cases);
+    let root = project.0.path();
+    let file = format!("{}.toml", axon::cache::hash_string("main.intent"));
+    let checked = root.join(".synapse-cache/expanded").join(&file);
+    let passed = root.join(".synapse-cache/passed").join(&file);
+    let calls = || fs::read_to_string(root.join("claude.log")).unwrap().lines().count();
+
+    project.succeeds(&["check"], b"");
+    assert!(checked.is_file() && !passed.exists());
+    project.expect_test(&["test", "--replay"], false, "no intact passing expansion");
+    assert_eq!(calls(), 2);
+    project.expect_test(&["test"], true, "expansion cache hit");
+    assert_eq!(calls(), 2);
+
+    let saved = fs::read_to_string(&passed)?;
+    assert!(!saved.contains("fixture-secret"));
+    let record = saved.parse::<toml::Table>().unwrap();
+    assert!(record["main"].as_str().unwrap().contains("calculator.calculate()"));
+    assert!(record["modules"]["calculator"].as_str().unwrap().contains("returns 42"));
+    assert_eq!(
+        record["passed"]["examples_toml"].as_str().unwrap(),
+        axon::cache::hash_string(cases)
+    );
+    let hashes = &record["inputs"]["output"];
+    assert_eq!(
+        hashes["expansion"].as_str().unwrap(),
+        axon::cache::hash_file(&checked).unwrap()
+    );
+    assert_eq!(hashes["binary"].as_str().unwrap().len(), 64);
+
+    project.write("module.response", "pub function calculate() -> Int\n  returns 9");
+    project.expect_test(&["test", "--fresh"], false, "fresh expansion");
+    assert_eq!(calls(), 4);
+    project.expect_test(&["test"], false, "expansion cache hit");
+    project.expect_test(&["test", "--replay"], true, "replaying saved expansion");
+    assert_eq!(calls(), 4);
+    assert_eq!(fs::read_to_string(&passed)?, saved);
+
+    project.write("examples.toml", &cases.replace("42", "9"));
+    project.expect_test(&["test", "--replay"], false, "stdout expected");
+    assert_eq!(calls(), 4);
+    project.write("examples.toml", cases);
+    project.script("claude", "#!/bin/sh\necho call >> claude.log\nexit 1\n");
+    assert!(!project.axon(&["build", "--force"]).status.success());
+    assert!(!checked.exists());
+    project.expect_test(&["test", "--replay"], true, "1 example passed");
+    project.expect_test(&["test"], false, "fresh expansion");
+    assert_eq!(calls(), 6);
+    assert_eq!(fs::read_to_string(&passed)?, saved);
+
+    fs::write(&passed, saved.replace("returns 42", "returns 43"))?;
+    project.expect_test(&["test", "--replay"], false, "no intact passing expansion");
+    assert_eq!(calls(), 6);
+    Ok(())
+}
+
+#[test]
+fn current_cases_and_dependencies_are_checked_on_every_run() -> std::io::Result<()> {
+    let project = Project::new("main.intent");
+    project.write("main.intent", "application demo:\n  capabilities:\n    service: import\n  intent:\n    description: ask service\n    properties:\n      - uses service to compute an answer");
+    project.write("src/service.synapse", "pub function answer() -> Int\n  returns 1");
+    project.write(
+        "main.response",
+        "import service\nfunction main() -> Int\n  returns service.answer()",
+    );
+    let cases = "[[application]]\nstdout=\"1\\n\"\nstderr=''\nstatus=0";
+    project.write("examples.toml", cases);
+    project.expect_test(&["test"], true, "fresh expansion");
+    project.write("examples.toml", &cases.replace("1", "2"));
+    project.expect_test(&["test"], false, "expansion cache hit");
+    project.write("examples.toml", cases);
+    project.write("src/service.synapse", "pub function answer() -> Int\n  returns 2");
+    project.expect_test(&["test"], false, "fresh expansion");
+    project.expect_test(&["test", "--replay"], false, "stdout expected");
+    project.write("src/service.synapse", "pub function renamed() -> Int\n  returns 1");
+    project.expect_test(&["test", "--replay"], false, "answer");
+    assert_eq!(fs::read_to_string(project.0.path().join("claude.log"))?, "call\ncall\n");
+    Ok(())
+}
+
+#[test]
+fn generation_settings_and_current_signatures_control_reuse() -> std::io::Result<()> {
+    let project = Project::new("main.intent");
+    let source = format!("{}    examples:\n      - main(3) -> 6", math("factorial"));
+    project.write("main.intent", &source);
+    project.write("main.response", "function main(Int n) -> Int\n  returns 6");
+    let pinned = ["test", "--model", "a", "--no-templates"];
+    project.expect_test(&pinned, true, "fresh expansion");
+    project.write("main.response", "function main(Int n) -> Int\n  returns n");
+    project.expect_test(&pinned, true, "expansion cache hit");
+    project.expect_test(&["test", "--model", "b", "--no-templates"], false, "fresh expansion");
+    project.expect_test(&["test", "--model", "b"], true, "fresh expansion");
+    project.expect_test(&["test", "--no-llm"], true, "fresh expansion");
+    project.write("main.intent", &source.replace("-> 6", "-> 7"));
+    project.expect_test(&["test", "--replay"], false, "actual 6");
+    project.expect_test(&["test", "--no-llm"], false, "fresh expansion");
+    project.write("main.intent", &source.replace("Int n", "Int x"));
+    project.expect_test(&["test", "--replay"], false, "signature mismatch");
+    assert_eq!(fs::read_to_string(project.0.path().join("claude.log"))?, "call\ncall\n");
+    Ok(())
+}
+
+#[test]
+fn a_failed_fresh_request_cannot_silently_reuse_an_old_binary_or_expansion() {
+    let project = Project::new("main.intent");
+    project.write("main.intent", "application demo:\n  intent: return seven");
+    project.write("main.response", "function main() -> Int\n  returns 7");
+    project.write("examples.toml", "[[application]]\nstdout=\"7\\n\"\nstderr=''\nstatus=0");
+    project.succeeds(&["run"], b"7\n");
+    project.succeeds(&["test"], b"");
+    project.script("claude", "#!/bin/sh\nexit 1\n");
+    project.expect_test(&["test", "--fresh"], false, "fresh expansion");
+    project.expect_test(&["test", "--replay"], true, "replaying saved expansion");
+    for command in ["run", "check", "test"] {
+        assert!(!project.axon(&[command]).status.success(), "{command}");
+    }
+    for other in ["--no-llm", "--no-templates", "--fresh"] {
+        assert_eq!(project.axon(&["test", "--replay", other]).status.code(), Some(2));
+    }
+}
+
+#[test]
+fn passing_record_uses_the_cases_read_before_compilation() -> std::io::Result<()> {
+    let project = Project::new("main.intent");
+    let cases = "[[application]]\nstdout=\"7\\n\"\nstderr=''\nstatus=0";
+    project.write("main.intent", "application demo:\n  intent: return seven");
+    project.write("main.response", "function main() -> Int\n  returns 7");
+    project.write("examples.toml", cases);
+    project.write("next.toml", &cases.replace("7", "8"));
+    project.script(
+        "rustc",
+        "#!/bin/sh\nset -e\ncp next.toml examples.toml\nPATH=\"$PROJECT_TEST_ORIGINAL_PATH\" exec rustc \"$@\"\n",
+    );
+    project.succeeds(&["test"], b"");
+    let path = format!(".synapse-cache/passed/{}.toml", axon::cache::hash_string("main.intent"));
+    let saved = fs::read_to_string(project.0.path().join(path))?;
+    assert!(saved.contains(&axon::cache::hash_string(cases)));
+    project.expect_test(&["test", "--replay"], false, "stdout expected");
     Ok(())
 }
 
@@ -709,6 +873,8 @@ fn application_examples_compile_project_relative_crates_outside_the_build_tree()
     );
     assert!(!project.exists("target/rust"));
     assert!(!project.exists(".synapse-cache/manifest.toml"));
+    project.write("vendor/fixture_dep/src/lib.rs", "pub fn answer() -> i64 { 43 }");
+    project.expect_test(&["test", "--replay"], false, "stdout expected");
     Ok(())
 }
 

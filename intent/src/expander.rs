@@ -264,6 +264,46 @@ fn select_template(cap: &Capability, reserved: &HashSet<&str>, generation: &mut 
     Some(code)
 }
 
+/// Verify a restored module against the current declarations, including
+/// functions without examples. Undeclared result types may be inferred.
+///
+/// ```
+/// # use intent::{lexer::lex, parser::parse, expander::validate_module_output};
+/// let source =
+///     "module m:\n  capability f:\n    input: Int x\n    output: Int\n    intent: increment";
+/// let program = parse(&lex(source)?)?;
+/// let typed = cortex::compile_check("function f(Int x) -> Int\n  returns x + 1")?;
+/// validate_module_output(&program, &typed)?;
+/// let renamed = parse(&lex(&source.replace("Int x", "Int y"))?)?;
+/// assert!(validate_module_output(&renamed, &typed).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an error if the expanded names overlap, a signature is invalid
+/// or a required function is missing.
+pub fn validate_module_output(program: &IntentProgram, typed: &TypedProgram) -> Result<(), IntentError> {
+    declaration_names(program)?;
+    for module in &program.modules {
+        for cap in &module.capabilities {
+            let params = cap.inputs.iter().map(|p| (p.ty.as_str(), p.name.as_str()));
+            llm::require_signature(&cap.name, typed, &cap.name, params, cap.output.as_deref())?;
+        }
+        for pipe in &module.pipelines {
+            let signature = validator::pipeline_signature(pipe, &module.capabilities)?;
+            llm::require_signature(
+                &pipe.name,
+                typed,
+                &pipe.name,
+                signature.inputs.into_iter(),
+                Some(signature.output),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Reserves user declarations in the single namespace emitted for all Intent modules.
 fn declaration_names(program: &IntentProgram) -> Result<HashSet<&str>, IntentError> {
     let mut names = HashSet::new();
