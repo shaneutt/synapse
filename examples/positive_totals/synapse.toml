@@ -1,0 +1,6 @@
+[project]
+name = "positive_totals"
+version = "0.1.0"
+
+[build]
+entry = "src/main.intent"

@@ -1,7 +1,10 @@
 # Paired generation benchmark
 
 The experiment asks which step improves behavioral correctness for a single
-pinned model and toolchain. Python 3.11+ and the workspace toolchain suffice
+pinned model and toolchain. The [comparison report](report.md) covers
+offline controls and outstanding measurements.
+
+Python 3.11+ and the workspace toolchain suffice
 for the offline controls. Run from the repository root.
 
 ```console

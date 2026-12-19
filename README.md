@@ -39,11 +39,9 @@ application weather:
       - uses builtins to print the result
 ```
 
-> **Note**: Right now, a local `claude` command line
-> program is required. In future iterations, more LLM
-> sources will be made available. The long term plan is
-> to provide a specific, local, open/free model that
-> will be packaged with the compiler.
+> Generating an application like this one requires the `claude` CLI.
+> You can [test and replay a module offline](docs/guide.md#test-an-intent-module-offline)
+> using built-in templates. Synapse ships without model weights.
 
 The build tool `axon` uses an LLM to expand the
 `.intent` application directly into a `.synapse`
@@ -59,7 +57,8 @@ undeclared imports are rejected with suggestions.
 Build the toolchain from source:
 
 ```console
-cargo build --workspace --release
+cargo build --workspace --release --locked
+export PATH="$PWD/target/release:$PATH"
 ```
 
 Create, build, and run a project:
@@ -127,8 +126,11 @@ axon new <name>         # scaffold a new project
   language reference
 - [`docs/intent.md`](docs/intent.md): intent layer
   reference
-- [`docs/guide.md`](docs/guide.md): step-by-step
-  weather app walkthrough
+- [Project guide](docs/guide.md) with an offline Intent project and
+  an optional weather app walkthrough
+- [CLI reference](docs/cli.md) for Axon and Cortex
+- [Benchmark report](benchmarks/report.md) on the offline controls
+  and what remains unmeasured
 - [`docs/architecture.md`](docs/architecture.md):
   crate structure and pipeline
 - [`docs/builtins.md`](docs/builtins.md): built-in

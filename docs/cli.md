@@ -120,29 +120,34 @@ axon check
 
 ### `axon test [options]`
 
-Run the [typed examples](intent.md#typed-examples) in a project's
-`.intent` module entry. Axon checks the expansion as it does for
-`axon check`, then compiles a temporary executable. It calls each
-capability or pipeline directly, so the module can omit `main`.
+Select an `.intent` entry in [`synapse.toml`](project-config.md).
+Axon checks the expansion as it does for `axon check`, then compiles
+a temporary executable. Each case runs in its own process with
+a five-second timeout. Only run projects you trust.
 The normal project executable and build manifest stay untouched.
 
-Each case runs in its own process with a five-second timeout.
-Axon compares typed return values, including order and duplicates
-in lists. Printed output does not affect the comparison. A mismatch
-reports the source location, call, expected result and actual result.
-Crashes, timeouts, mismatches and missing examples all return a
-nonzero status. Only run projects you trust.
+For a module, Axon runs [typed examples](intent.md#typed-examples)
+and [filter properties](#filter-properties) by calling each tested
+capability or pipeline directly. The module can omit `main`. Axon
+compares typed results, including order and duplicates in lists.
+Printed output does not affect this comparison. A mismatched inline
+example reports the source location, call, expected and actual results.
 
-For an offline example, use
-[`list_processing.intent`](../examples/intent/modules/list_processing.intent)
-as the build entry in `synapse.toml` and run
+For an application, Axon runs the CLI wrapper and compares stdout,
+stderr and exit status with the [application cases](#application-cases).
+Crashes, timeouts, mismatches and missing examples all return a
+nonzero Axon status for either kind of entry.
+
+For an [offline walkthrough](guide.md#test-an-intent-module-offline),
+build Axon and put it on `PATH`. From the repository root, run
 
 ```console
+cd examples/positive_totals
 axon test --no-llm
 ```
 
-The example checks two calls to `keep_positive` and two calls to
-`double_then_count`. Omit `--no-llm` to allow model fallback.
+Expect `14 examples passed` for two calls each to `keep_positive` and
+`positive_total` plus ten filter inputs. Omit `--no-llm` to allow model fallback.
 Both modes can reuse a matching checked expansion. A cache hit
 still compiles a temporary binary and runs every example.
 
@@ -187,7 +192,7 @@ even when the correction passes.
 
 #### Replay a passing expansion
 
-Try these commands with the module above.
+Stay in the example project for these commands.
 
 ```console
 axon test --no-llm --fresh
@@ -202,6 +207,8 @@ the current declarations and dependencies and runs the current cases.
 If the code is incompatible or the expectations have changed, replay
 can fail. Missing or damaged replay data produces an error. Replay
 never calls a model or updates the saved result.
+Use `--trace` with replay to record the outcome. Replay excludes
+`--no-llm`, `--no-templates`, `--model`, `--fresh` and `--repair`.
 
 A new passing test replaces the replay record for that entry.
 A failed attempt leaves it available. A candidate that type-checks
@@ -210,9 +217,9 @@ Use `--fresh` to request another candidate.
 
 #### Filter properties
 
-Put an optional `examples.toml` next to `synapse.toml`. For the module
-above, use the following table to check `keep_positive` alongside
-the four inline examples.
+Put an optional `examples.toml` next to `synapse.toml`. The
+[example project](../examples/positive_totals/examples.toml) already
+includes this table to check `keep_positive` alongside the inline examples.
 
 ```toml
 [[filter]]
