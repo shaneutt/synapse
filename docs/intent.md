@@ -313,14 +313,24 @@ Each capability prompt includes
 - Rules for valid Synapse syntax
 
 Inline examples are visible to the provider. Keep hidden cases outside
-the Intent source. Axon does not append `examples.toml` or test results
-to the prompt.
+the Intent source. Neither `examples.toml` nor process output is
+included in any generation or repair prompt.
 
 Cortex checks each generated function against its declared
-name, ordered parameters and return type. Invalid responses
-are retried once. The expander collects imports at the top
+name, ordered parameters and return type. The program has one
+repair allowance across all providers, modules and capabilities.
+When a response fails validation, the provider receives the failing
+declaration and compiler diagnostic with the original request.
+Provider errors are final. The expander collects imports at the top
 of the program and type-checks the complete source, including
 templates, generated helpers and pipelines.
+
+With [`axon test --repair`](cli.md#repair-a-generated-capability) or
+`Generation::with_example_repair()`, a failing inline example can use
+the same allowance. Only the affected capability gets another request.
+Axon compiles and tests the whole replacement before saving a pass.
+Rust callers can read the candidate's total model calls from
+`generation.candidate.calls()`. A fresh expansion resets the count.
 
 ### Application Expansion
 

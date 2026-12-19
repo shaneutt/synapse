@@ -9,7 +9,7 @@ use crate::{
     ast::{Application, Capability, Pipeline, Property},
     error::IntentError,
     guardrails, prompt,
-    provider::{Attempt, Claude, Generation, Outcome, Route, Target, Usage, digest, elapsed_us},
+    provider::{Attempt, Claude, Generation, Outcome, Repair, Route, Target, Usage, digest, elapsed_us},
     validator,
 };
 
@@ -47,7 +47,7 @@ pub struct ExpandedApplication {
 ///
 /// Builds a structured prompt, invokes `claude -p`, validates
 /// the response through cortex, and returns the generated
-/// Synapse source. Retries once if the first attempt produces
+/// Synapse source. Requests one correction if the first attempt produces
 /// invalid code.
 ///
 /// # Errors
@@ -64,6 +64,7 @@ pub fn expand_with_claude(cap: &Capability) -> Result<String, IntentError> {
         cap,
         &[],
         &ModuleMap::new(),
+        None,
         &mut Generation::new(false, Some(&mut claude)),
     )?
     .0)
@@ -73,7 +74,7 @@ pub fn expand_with_claude(cap: &Capability) -> Result<String, IntentError> {
 ///
 /// Builds a module-specific prompt, invokes `claude -p`, validates
 /// the response through cortex, and returns the generated Synapse
-/// source. Retries once if the first attempt produces invalid code.
+/// source. Requests one correction if the first attempt produces invalid code.
 ///
 /// # Errors
 ///
@@ -98,13 +99,13 @@ pub fn expand_new_module(
 }
 
 /// Expands an [`Application`] directly into `.synapse` source code
-/// by calling the `claude` CLI in a single LLM call.
+/// by calling the `claude` CLI.
 ///
 /// `apis` provides the resolved public API for each declared
 /// capability so the prompt shows the LLM exactly what functions
 /// are available.
 ///
-/// Returns the validated `.synapse` source string. Retries once
+/// Returns the validated `.synapse` source string. Requests one correction
 /// if the first attempt produces invalid code.
 ///
 /// ```no_run
@@ -205,7 +206,8 @@ pub(crate) fn generate_application(
         generation,
         Target::Application,
         &app.name,
-        &prompt::build_application_prompt(app, apis),
+        prompt::build_application_prompt(app, apis),
+        None,
         apis,
         |typed| {
             validate_application_output(app, &typed)?;
@@ -226,7 +228,8 @@ pub(crate) fn generate_module(
         generation,
         Target::Module,
         name,
-        &prompt::build_new_module_prompt(name, properties, apis),
+        prompt::build_new_module_prompt(name, properties, apis),
+        None,
         apis,
         |typed| {
             if let Some(app) = app {
@@ -242,13 +245,15 @@ pub(crate) fn generate_capability(
     cap: &Capability,
     pipelines: &[Pipeline],
     apis: &ModuleMap,
+    example: Option<String>,
     generation: &mut Generation<'_>,
 ) -> Result<(String, TypedProgram), IntentError> {
     generate(
         generation,
         Target::Capability,
         &cap.name,
-        &prompt::build_capability_prompt(cap, pipelines, apis),
+        prompt::build_capability_prompt(cap, pipelines, apis),
+        example,
         apis,
         |typed| {
             let params = cap.inputs.iter().map(|p| (p.ty.as_str(), p.name.as_str()));
@@ -269,7 +274,8 @@ fn generate<T>(
     generation: &mut Generation<'_>,
     target: Target,
     name: &str,
-    prompt: &str,
+    mut prompt: String,
+    example: Option<String>,
     apis: &ModuleMap,
     verify: impl Fn(TypedProgram) -> Result<T, IntentError>,
 ) -> Result<(String, T), IntentError> {
@@ -287,9 +293,16 @@ fn generate<T>(
         Ok((code.to_owned(), checked))
     };
 
-    let mut attempt = |number| {
+    let mut feedback = example.map(|diagnostic| (Repair::Example, diagnostic));
+    loop {
+        let repair = feedback.as_ref().map(|(kind, _)| *kind);
+        if let Some((kind, diagnostic)) = feedback.take() {
+            generation.candidate.repair = Some(kind);
+            prompt::append_repair(&mut prompt, target, name, &diagnostic);
+        }
+        generation.candidate.calls += 1;
         let start = Instant::now();
-        let response = provider.generate(prompt);
+        let response = provider.generate(&prompt);
         let elapsed_us = elapsed_us(start);
         let (response, result) = match response {
             Ok(response) => {
@@ -301,7 +314,8 @@ fn generate<T>(
         if let Some(trace) = &mut generation.trace {
             trace.push(Attempt {
                 name: name.to_owned(),
-                attempt: number,
+                attempt: if repair.is_some() { 2 } else { 1 },
+                repair,
                 elapsed_us,
                 input_sha256: digest(prompt.as_bytes()),
                 outcome: match (&response, &result) {
@@ -319,15 +333,13 @@ fn generate<T>(
                 target,
             });
         }
-        result
-    };
-
-    match attempt(1) {
-        Err(IntentError::LlmOutputInvalid { .. }) => {
-            tracing::warn!(name, "first LLM attempt invalid, retrying");
-            attempt(2)
-        },
-        result => result,
+        match result {
+            Err(IntentError::LlmOutputInvalid { message, .. }) if generation.candidate.repair.is_none() => {
+                generation.candidate.fragments.clear();
+                feedback = Some((Repair::Compiler, format!("Compiler error: {message}")));
+            },
+            result => return result,
+        }
     }
 }
 
@@ -387,6 +399,40 @@ fn invalid(name: &str, message: impl Into<String>) -> IntentError {
 mod tests {
     use super::*;
     use crate::{lexer::lex, parser::parse};
+
+    #[test]
+    fn repair_contains_the_original_compiler_error_and_the_entry_name() -> Result<(), IntentError> {
+        use crate::provider::{Provider, ProviderError, Response};
+
+        /// Keep both requests for comparison.
+        #[derive(Default)]
+        struct Capture(Vec<String>);
+        impl Provider for Capture {
+            fn name(&self) -> &str {
+                "capture"
+            }
+
+            fn generate(&mut self, prompt: &str) -> Result<Response, ProviderError> {
+                self.0.push(prompt.to_owned());
+                Ok(Response::from(if self.0.len() == 1 {
+                    "function main() -> Int\n  returns missing"
+                } else {
+                    "function main() -> Int\n  returns 8"
+                }))
+            }
+        }
+        let program = parse(&lex("application demo:\n  intent: eight")?)?;
+        let mut capture = Capture::default();
+        let mut generation = Generation::new(false, Some(&mut capture));
+        let (code, _) = generate_application(&program.applications[0], &ModuleMap::new(), &mut generation)?;
+        assert!(code.contains("returns 8"));
+        assert_eq!(generation.candidate.calls(), 2);
+        assert_eq!(capture.0.len(), 2);
+        assert!(capture.0[1].starts_with(&capture.0[0]));
+        assert!(capture.0[1].contains("REPAIR application 'demo'"));
+        assert!(capture.0[1].contains("undefined variable 'missing'"));
+        Ok(())
+    }
 
     #[test]
     fn fences_must_wrap_a_complete_body() {

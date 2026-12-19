@@ -45,7 +45,7 @@ The intent crate has its own lex/parse pipeline for
 | `validator` | Structural validation (duplicates, missing intents, type refs) |
 | `templates` | 11 built-in code generation templates |
 | `expander` | Orchestrates template + LLM expansion |
-| `llm` | Checks responses and handles retries |
+| `llm` | Checks responses and supplies repair diagnostics |
 | `provider` | Claude CLI, offline fixtures and generation traces |
 | `prompt` | Builds structured prompts for the LLM |
 | `error` | `IntentError` variants |
@@ -64,8 +64,10 @@ Intent validates the program before expansion.
   Pipelines become chained calls with local bindings.
 
 Cortex checks each LLM response and the complete expanded
-program. The expander retries an invalid response once and
-returns the checked program with the generated source.
+program. One correction is available per candidate, including
+its generated dependencies. The first invalid response gets compiler
+feedback. With `axon test --repair`, an inline example can spend the
+same allowance. Axon rechecks the entire repaired program.
 
 ## Cortex (Compiler)
 

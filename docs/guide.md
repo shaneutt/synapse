@@ -32,8 +32,9 @@ axon expand examples/intent/applications/app_weather.intent > weather.synapse
 Axon asks the `claude` CLI to generate the application.
 The prompt includes the language spec, built-in signatures,
 arguments and intent. Cortex checks the output and the
-expander verifies the signature of `main`. An invalid
-response gets one retry.
+expander verifies the signature of `main`. An invalid response
+gets one correction with the compiler diagnostic. The application
+shares that allowance with all its generated modules.
 
 One possible expansion follows.
 
@@ -214,3 +215,8 @@ A successful run saves the checked expansion and generated modules.
 Use `axon test --fresh` to try another expansion. If it fails,
 `axon test --replay` can still run the last passing expansion
 against today's examples and dependencies without a model.
+
+For generated capabilities,
+[`axon test --repair`](cli.md#repair-a-generated-capability)
+lets a failed inline example use the same correction allowance.
+Axon reruns the entire suite against the new code.

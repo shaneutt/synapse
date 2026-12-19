@@ -11,9 +11,9 @@ use cortex::{
     typed_ast::TypedProgram,
 };
 use intent::{
-    ast::{Application, CapabilityKind, Example},
+    ast::{Application, CapabilityKind, Module},
     llm::ExpandedApplication,
-    provider::{Claude, Generation},
+    provider::{Candidate, Claude, Generation},
 };
 
 mod examples;
@@ -440,6 +440,10 @@ pub enum TestMode {
 
 /// Run the current examples with explicit generation and cache settings.
 /// Replay ignores generation settings and never calls a provider.
+/// Enable [example repair] to allow one failed inline example to request
+/// a correction if generation has not already used the opportunity.
+///
+/// [example repair]: intent::provider::Generation::with_example_repair
 ///
 /// ```
 /// # use axon::{build::{test_with, TestMode}, project::{load_config, scaffold}};
@@ -485,6 +489,7 @@ pub fn test_with(
     generation: &mut Generation<'_>,
     mode: TestMode,
 ) -> Result<usize, Box<dyn std::error::Error>> {
+    generation.candidate = Candidate::default();
     let mut prepared = prepare_for(dir, config, generation, Purpose::Test(mode))?;
     let mut cargo_lock = None;
     let count = if prepared.entry.app_meta.is_some() {
@@ -496,18 +501,13 @@ pub fn test_with(
         }
         examples::run_application(dir, scratch.path(), &binary.0, &prepared.suite.application)?
     } else {
-        examples::run(
-            &config.build.entry,
-            &prepared.typed,
-            &prepared.cases,
-            &prepared.suite.filter,
-            &mut prepared.manifest.output,
-        )?
+        test_modules(dir, &mut prepared, generation, mode)?
     };
     if mode != TestMode::Replay {
         cache::store_application(
             dir,
             &prepared.manifest,
+            &generation.candidate,
             &prepared.entry.synapse_source,
             &prepared.entry.generated_modules,
             Some(cache::Passed {
@@ -518,6 +518,57 @@ pub fn test_with(
         )?;
     }
     Ok(count)
+}
+
+/// Recompile and run the entire suite after a correction. Even a rejected
+/// correction spends the candidate's allowance across automatic cache hits.
+fn test_modules(
+    dir: &Path,
+    prepared: &mut Prepared,
+    generation: &mut Generation<'_>,
+    mode: TestMode,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let run = |typed: &TypedProgram, output: &mut cache::OutputHashes| {
+        examples::run(
+            &prepared.manifest.entry,
+            typed,
+            &prepared.definitions,
+            &prepared.suite.filter,
+            output,
+        )
+    };
+    let report = run(&prepared.typed, &mut prepared.manifest.output)?;
+    if mode == TestMode::Replay || report.visible.is_empty() {
+        return report.finish();
+    }
+    let repair = intent::expander::repair_example(
+        &prepared.definitions,
+        &prepared.modules.apis,
+        generation,
+        &report.visible,
+    );
+    let correction = match repair {
+        Ok(None) => return report.finish(),
+        Ok(Some((expanded, typed))) => {
+            prepared.entry.synapse_source = expanded.main_synapse;
+            prepared.typed = typed;
+            Ok(())
+        },
+        Err(error) => Err(error),
+    };
+    drop(report);
+    prepared.manifest.output = cache::OutputHashes::default();
+    prepared.manifest.output.expansion = cache::store_application(
+        dir,
+        &prepared.manifest,
+        &generation.candidate,
+        &prepared.entry.synapse_source,
+        &prepared.entry.generated_modules,
+        None,
+    )?;
+    correction?;
+    eprintln!("retesting all examples after repair");
+    run(&prepared.typed, &mut prepared.manifest.output)?.finish()
 }
 
 /// Tests need visible cases from the same source snapshot as the expansion.
@@ -531,8 +582,8 @@ enum Purpose {
 
 /// Checked sources and their input digests travel together until compilation succeeds.
 struct Prepared {
-    /// Checked examples selected for execution.
-    cases: Vec<Example>,
+    /// Validated declarations, including the only examples eligible for repair.
+    definitions: Vec<Module>,
     /// Additional project cases kept separate from the model input.
     suite: suite::Suite,
     /// Source text and application wrapper settings.
@@ -577,7 +628,7 @@ fn prepare_for(
         modules.imports(dir, Path::new(entry), &program, &mut manifest)?;
         let typed = cortex::checker::check_with_modules(&program, &modules.apis)?;
         return Ok(Prepared {
-            cases: Vec::new(),
+            definitions: Vec::new(),
             suite: suite::Suite::default(),
             entry: ResolvedEntry {
                 synapse_source: source,
@@ -616,7 +667,8 @@ fn prepare_for(
     } else {
         cache::cached_application(dir, &manifest, replay)
     };
-    let (expanded, typed) = if let Some((cached, digest)) = cached {
+    let (expanded, typed) = if let Some((cached, digest, candidate)) = cached {
+        generation.candidate = candidate;
         if replay {
             eprintln!("replaying saved expansion against current inputs and examples");
         } else if matches!(purpose, Purpose::Test(_)) {
@@ -645,17 +697,20 @@ fn prepare_for(
         }
         let (expanded, typed) = intent::expander::expand_with(&program, &modules.apis, generation)?;
         modules.generated(&expanded.modules, caps)?;
-        manifest.output.expansion =
-            cache::store_application(dir, &manifest, &expanded.main_synapse, &expanded.modules, None)?;
+        manifest.output.expansion = cache::store_application(
+            dir,
+            &manifest,
+            &generation.candidate,
+            &expanded.main_synapse,
+            &expanded.modules,
+            None,
+        )?;
         (expanded, typed)
     };
     let app_meta = application.map(to_app_meta);
     Ok(Prepared {
         suite,
-        cases: match purpose {
-            Purpose::Compile => Vec::new(),
-            Purpose::Test(_) => examples::collect(program.modules),
-        },
+        definitions: program.modules,
         entry: ResolvedEntry {
             synapse_source: expanded.main_synapse,
             app_meta,
@@ -814,6 +869,10 @@ pub fn expand_intent_file(path: &Path, use_llm: bool) -> Result<String, Box<dyn 
 /// let mut generation = Generation::new(false, Some(&mut fixture));
 /// let expanded = expand_intent_file_with(&path, &mut generation)?;
 /// assert!(expanded.main_synapse.contains("returns 0"));
+/// assert_eq!(generation.candidate.calls(), 1);
+/// std::fs::write(&path, "invalid")?;
+/// assert!(expand_intent_file_with(&path, &mut generation).is_err());
+/// assert_eq!(generation.candidate.calls(), 0);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
@@ -824,6 +883,7 @@ pub fn expand_intent_file_with(
     path: &Path,
     generation: &mut Generation<'_>,
 ) -> Result<ExpandedApplication, Box<dyn std::error::Error>> {
+    generation.candidate = Candidate::default();
     let dir = if Path::new("synapse.toml").is_file() {
         Path::new(".")
     } else {
@@ -1016,7 +1076,15 @@ mod tests {
             main_synapse: "value x = undefined".to_owned(),
             modules: HashMap::new(),
         };
-        cache::store_application(&root, &inputs, &invalid.main_synapse, &invalid.modules, None).unwrap();
+        cache::store_application(
+            &root,
+            &inputs,
+            &Candidate::default(),
+            &invalid.main_synapse,
+            &invalid.modules,
+            None,
+        )
+        .unwrap();
         assert!(prepare(&root, &config, false).is_err());
         assert!(cache::load_manifest(&root).is_none());
     }

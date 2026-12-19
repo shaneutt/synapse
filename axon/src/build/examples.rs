@@ -16,7 +16,10 @@ use cortex::{
     emitter,
     typed_ast::{TypedDeclaration, TypedProgram},
 };
-use intent::ast::{Example, Literal, Module};
+use intent::{
+    ast::{Example, Literal, Module},
+    expander::ExampleFailure,
+};
 
 use super::suite::{Application, Filter, Predicate};
 
@@ -108,18 +111,21 @@ pub(super) fn has_cases(modules: &[Module]) -> bool {
     })
 }
 
-/// Take ownership only after validation and expansion have seen the whole program.
-pub(super) fn collect(modules: Vec<Module>) -> Vec<Example> {
-    modules
-        .into_iter()
-        .flat_map(|module| {
-            module
-                .capabilities
-                .into_iter()
-                .flat_map(|cap| cap.examples)
-                .chain(module.pipelines.into_iter().flat_map(|pipe| pipe.examples))
-        })
-        .collect()
+/// Keep printable failures separate from the typed, inline feedback.
+pub(super) struct Report<'suite> {
+    /// Number of examples and filter inputs exercised.
+    count: usize,
+    /// Local diagnostics, including any project cases and process output.
+    failures: Vec<String>,
+    /// Only author-provided examples are eligible for model feedback.
+    pub(super) visible: Vec<(&'suite Example, ExampleFailure)>,
+}
+
+impl Report<'_> {
+    /// Report every failure from the selected program.
+    pub(super) fn finish(self) -> Result<usize, Box<dyn Error>> {
+        result(self.count, &self.failures)
+    }
 }
 
 /// Both kinds of calls use the same per-input timeout and failure reporting.
@@ -131,15 +137,22 @@ enum Call<'suite> {
 }
 
 /// Run every case against the same executable, including after a failed case.
-pub(super) fn run(
+pub(super) fn run<'suite>(
     entry: &str,
     program: &TypedProgram,
-    cases: &[Example],
-    filters: &[Filter],
+    modules: &'suite [Module],
+    filters: &'suite [Filter],
     output: &mut crate::cache::OutputHashes,
-) -> Result<usize, Box<dyn Error>> {
-    let calls: Vec<_> = cases
+) -> Result<Report<'suite>, Box<dyn Error>> {
+    let calls: Vec<_> = modules
         .iter()
+        .flat_map(|module| {
+            module
+                .capabilities
+                .iter()
+                .flat_map(|cap| &cap.examples)
+                .chain(module.pipelines.iter().flat_map(|pipe| &pipe.examples))
+        })
         .map(Call::Example)
         .chain(
             filters
@@ -158,6 +171,7 @@ pub(super) fn run(
     output.binary = crate::cache::hash_file(&binary)?;
 
     let mut failures = Vec::new();
+    let mut visible = Vec::new();
     for (index, call) in calls.iter().enumerate() {
         let mut command = Command::new(&binary);
         command
@@ -167,29 +181,44 @@ pub(super) fn run(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log)?);
-        let reason = match execute(&mut command, CASE_TIMEOUT) {
+        let (reason, kind) = match execute(&mut command, CASE_TIMEOUT) {
             Ok(status) if status.success() => continue,
             Ok(status) => {
                 let mut bytes = Vec::new();
                 fs::File::open(&log)?.take(MAX_DIAGNOSTIC).read_to_end(&mut bytes)?;
                 let diagnostic = String::from_utf8_lossy(&bytes);
                 if status.code() == Some(1) && diagnostic.starts_with("actual ") {
-                    diagnostic.trim_end().to_owned()
+                    (diagnostic.trim_end().to_owned(), Some(ExampleFailure::Mismatch))
                 } else {
-                    format!("process failed ({status}) {}", diagnostic.trim())
+                    (
+                        format!("process failed ({status}) {}", diagnostic.trim()),
+                        Some(ExampleFailure::Crash),
+                    )
                 }
             },
-            Err(error) => error.to_string(),
+            Err(error) => (
+                error.to_string(),
+                (error.kind() == io::ErrorKind::TimedOut).then_some(ExampleFailure::Timeout),
+            ),
         };
         failures.push(match call {
-            Call::Example(case) => format!("{entry}:{}: expected {case}, {reason}", case.span),
+            Call::Example(case) => {
+                if let Some(kind) = kind {
+                    visible.push((*case, kind));
+                }
+                format!("{entry}:{}: expected {case}, {reason}", case.span)
+            },
             Call::Filter(filter, input) => format!(
                 "examples.toml: {:?} filter seed {}: {}({input:?}), {reason}",
                 filter.predicate, filter.seed, filter.function
             ),
         });
     }
-    result(calls.len(), &failures)
+    Ok(Report {
+        count: calls.len(),
+        failures,
+        visible,
+    })
 }
 
 /// Exercise the real CLI in the project directory with only the case environment.

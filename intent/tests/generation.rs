@@ -9,7 +9,7 @@ use intent::{
     expander::{expand_checked, expand_with},
     lexer::lex,
     parser::parse,
-    provider::{Fixture, Generation, Outcome, Response, Route, Target, Usage},
+    provider::{Fixture, Generation, Outcome, Repair, Response, Route, Target, Usage},
 };
 use sha2::{Digest as _, Sha256};
 
@@ -145,14 +145,13 @@ exec /bin/cat "response$n"
             .output()
             .unwrap();
         assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
-        assert_eq!(fs::read_to_string(dir.0.join("count")).unwrap().trim(), "12");
+        assert_eq!(fs::read_to_string(dir.0.join("count")).unwrap().trim(), "11");
         return;
     }
     assert_eq!(env::var_os("SYNAPSE_INTENT_FIXTURE"), env::var_os("PATH"));
     let responses = [
         "function private() -> Int\n  returns 7",
         "import math\npub function calculate() -> Int\n  returns math.answer()",
-        "function helper() -> Int\n  returns 0",
         "import calculator\nfunction main() -> Int\n  returns calculator.calculate()",
         "```",
         "import builtins\npub function answer(Int n) -> Int\n  returns builtins.print(\"hello\")",
@@ -204,7 +203,7 @@ application demo:
         assert!(matches!(error, IntentError::InvalidExample { .. }), "{error}");
     }
     assert!(!std::path::Path::new("count").exists());
-    let mut fixture = Fixture::new(responses[..4].iter().copied());
+    let mut fixture = Fixture::new(responses[..3].iter().copied());
     let mut attempts = Vec::new();
     let mut generation = Generation::new(true, Some(&mut fixture)).with_trace(&mut attempts);
     let actual = expand_with(&app, &apis, &mut generation).unwrap();
@@ -218,7 +217,6 @@ application demo:
         [
             ("calculator", Target::Module, Outcome::Invalid),
             ("calculator", Target::Module, Outcome::Accepted),
-            ("demo", Target::Application, Outcome::Invalid),
             ("demo", Target::Application, Outcome::Accepted),
         ],
     );
@@ -226,6 +224,10 @@ application demo:
         let prompt = fs::read(format!("prompt{}", idx + 1)).unwrap();
         assert_eq!(attempt.input_sha256, format!("{:x}", Sha256::digest(prompt)));
     }
+    assert_eq!(attempts[1].repair, Some(Repair::Compiler));
+    let diagnostic = fs::read_to_string("prompt2").unwrap();
+    assert!(diagnostic.contains("REPAIR module 'calculator'"));
+    assert!(diagnostic.contains("expected at least one public function"));
     let (generated, typed) = expected;
     let module = cortex::compile_check_with_modules(&generated.modules["calculator"], &apis).unwrap();
     apis.insert(
@@ -246,7 +248,7 @@ application demo:
     let module = "module m:\n  capability factorial:\n    input: Int n\n    output: Int\n    intent: factorial\n  capability answer:\n    input: Int n\n    output: Int\n    intent: display greeting";
     let (generated, typed) = expand_checked(&program(module), true, &ModuleMap::new()).unwrap();
     assert!(
-        fs::read_to_string("prompt5")
+        fs::read_to_string("prompt4")
             .unwrap()
             .contains("imports before any function declarations")
     );
@@ -263,13 +265,13 @@ application demo:
         expand_checked(&program(mixed), true, &ModuleMap::new()),
         Err(IntentError::CompilationFailed { .. })
     ));
-    assert_eq!(fs::read_to_string("count").unwrap().trim(), "8");
+    assert_eq!(fs::read_to_string("count").unwrap().trim(), "7");
     let inferred = "module m:\n  capability even:\n    input: Int n\n    output: Bool\n    intent: determine whether n is even\n  capability rev:\n    input: List<Int> xs\n    intent: reverse list\n  pipeline p:\n    rev(xs) -> even(result)";
     assert!(matches!(
         expand_checked(&program(inferred), true, &ModuleMap::new()),
         Err(IntentError::CompilationFailed { .. })
     ));
-    assert_eq!(fs::read_to_string("count").unwrap().trim(), "9");
+    assert_eq!(fs::read_to_string("count").unwrap().trim(), "8");
     let conflict = module.replace("answer", "broken");
     assert!(matches!(
         expand_checked(&program(&conflict), true, &ModuleMap::new()),
@@ -330,6 +332,9 @@ fn templates_and_generation_are_independent_and_every_call_is_traced() {
     assert_eq!(trace[1].attempt, 1);
     assert_eq!(trace[2].outcome, Outcome::Accepted);
     assert_eq!(trace[2].attempt, 2);
+    assert_eq!(trace[1].repair, None);
+    assert_eq!(trace[2].repair, Some(Repair::Compiler));
+    assert_ne!(trace[1].input_sha256, trace[2].input_sha256);
     assert!(matches!(&trace[2].route, Route::Provider {
         provider, model: None, prompt_version: intent::prompt::VERSION, usage
     } if provider == "fixture" && *usage == Usage::default()));
@@ -393,4 +398,54 @@ fn capability_prompts_and_type_checks_share_the_resolved_apis() {
         typed,
         cortex::compile_check_with_modules(&expanded.main_synapse, &apis).unwrap()
     );
+}
+
+#[test]
+fn each_program_shares_one_repair_across_all_declarations() {
+    let app = program(
+        "application demo:
+  capabilities:
+    alpha: new module
+    beta: new module
+  intent:
+    description: calculate
+    properties:
+      - uses alpha to get a number
+      - uses beta to compute an answer",
+    );
+    let modules = program(
+        "module m:
+  capability first:
+    output: Int
+    intent: give me a number
+module n:
+  capability last:
+    output: Int
+    intent: give me another number",
+    );
+    for (input, first, second, name) in [
+        (
+            &app,
+            "pub function f() -> Int\n  returns 1",
+            "pub function g() -> Int\n  returns 2",
+            "demo",
+        ),
+        (&modules, "function first() -> Int\n  returns 1", "", "last"),
+    ] {
+        let mut responses = vec!["invalid", first];
+        if !second.is_empty() {
+            responses.push(second);
+        }
+        responses.extend(["invalid", "unexpected retry"]);
+        let mut fixture = Fixture::new(responses);
+        let mut trace = vec![];
+        let mut generation = Generation::new(false, Some(&mut fixture)).with_trace(&mut trace);
+        let error = expand_with(input, &ModuleMap::new(), &mut generation);
+        assert!(matches!(error, Err(IntentError::LlmOutputInvalid {name: actual, ..}) if actual == name));
+        let expected = if second.is_empty() { 3 } else { 4 };
+        assert_eq!(generation.candidate.calls(), expected);
+        assert_eq!(trace.len(), expected);
+        assert_eq!(trace.iter().filter(|attempt| attempt.repair.is_some()).count(), 1);
+        assert_eq!(trace.last().map(|attempt| attempt.outcome), Some(Outcome::Invalid));
+    }
 }

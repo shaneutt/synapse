@@ -68,7 +68,9 @@ LLM expansion is implemented via the `claude` CLI. When
 no template matches and `--no-llm` is not set, the
 expander calls Claude to generate the function body.
 The LLM output is validated through cortex before being
-accepted, with one automatic retry on failure.
+accepted. A program gets one correction with compiler feedback.
+An unused correction can go to a failing inline example with
+`axon test --repair`.
 
 ## Syntax Reference
 

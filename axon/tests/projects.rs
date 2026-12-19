@@ -212,7 +212,7 @@ fn only_complete_passes_are_replayable_across_failed_regeneration_and_force() ->
     assert_eq!(hashes["binary"].as_str().unwrap().len(), 64);
 
     project.write("module.response", "pub function calculate() -> Int\n  returns 9");
-    project.expect_test(&["test", "--fresh"], false, "fresh expansion");
+    project.expect_test(&["test", "--fresh", "--repair"], false, "fresh expansion");
     assert_eq!(calls(), 4);
     project.expect_test(&["test"], false, "expansion cache hit");
     project.expect_test(&["test", "--replay"], true, "replaying saved expansion");
@@ -297,7 +297,7 @@ fn a_failed_fresh_request_cannot_silently_reuse_an_old_binary_or_expansion() {
     for command in ["run", "check", "test"] {
         assert!(!project.axon(&[command]).status.success(), "{command}");
     }
-    for other in ["--no-llm", "--no-templates", "--fresh"] {
+    for other in ["--no-llm", "--no-templates", "--fresh", "--repair"] {
         assert_eq!(project.axon(&["test", "--replay", other]).status.code(), Some(2));
     }
 }
@@ -828,8 +828,12 @@ function keep(List<Int> xs) -> List<Int>
         project.write("main.response", &implementation);
         project.write("examples.toml", filter);
         project.succeeds(&["check"], b"");
-        let failed = project.axon(&["test"]);
+        let failed = project.axon(&["test", "--repair"]);
         assert!(!failed.status.success(), "{implementation}");
+        assert_eq!(
+            fs::read_to_string(project.0.path().join("claude.log")).unwrap(),
+            "call\n"
+        );
         let errors = String::from_utf8_lossy(&failed.stderr);
         assert!(errors.contains("seed 42: keep([3, -2, 0, 3, -2, 7, -1])"), "{errors}");
         assert!(errors.contains(reason), "{errors}");
@@ -979,4 +983,172 @@ exec cat main.response
     assert_eq!(trace["success"].as_bool(), Some(false));
     assert!(trace["attempts"].as_array().unwrap().is_empty());
     assert!(!project.exists(".synapse-cache"));
+}
+
+#[test]
+fn cached_pipeline_repair_reuses_other_fragments_and_rechecks_the_whole_suite() -> Result<(), Box<dyn std::error::Error>>
+{
+    let project = Project::new("main.intent");
+    project.write(
+        "main.intent",
+        "module m:
+  capability double:
+    input: Int x
+    output: Int
+    intent: multiply the input by two
+  capability add:
+    input: Int x
+    output: Int
+    intent: increment by one
+    examples:
+      - add(3) -> 4
+  pipeline compute:
+    double(n) -> add(doubled)
+    examples:
+      - compute(2) -> 5",
+    );
+    project.script(
+        "claude",
+        r#"#!/bin/sh
+set -eu
+echo call >> claude.log
+printf '%s' "$2" >prompt
+case "$2" in
+  *"REPAIR capability 'double'"*) printf 'function double(Int x) -> Int\n  returns x * 2';;
+  *'Name: add'*) printf 'function helper() -> Int\n  returns 1\nfunction add(Int x) -> Int\n  returns x + helper()';;
+  *) printf 'function double(Int x) -> Int\n  returns x';;
+esac
+"#,
+    );
+    let root = project.0.path();
+    project.expect_test(
+        &["test", "--fresh", "--trace", "first.toml"],
+        false,
+        "compute(2) -> 5, actual 3",
+    );
+    project.expect_test(
+        &["test", "--repair", "--trace", "final.toml"],
+        true,
+        "2 examples passed",
+    );
+    let prompt = fs::read_to_string(root.join("prompt"))?;
+    assert!(prompt.contains("REPAIR capability 'double'"));
+    assert!(prompt.contains("returned a different result. Expected compute(2) -> 5"));
+    assert!(!prompt.contains("add(3) -> 4"));
+    let trace = fs::read_to_string(root.join("final.toml"))?.parse::<toml::Table>()?;
+    assert_eq!(trace["candidate_calls"].as_integer(), Some(3));
+    let attempts = trace["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["name"].as_str(), Some("double"));
+    assert_eq!(attempts[0]["repair"].as_str(), Some("example"));
+    assert_eq!(attempts[0]["attempt"].as_integer(), Some(2));
+    assert_eq!(
+        attempts[0]["input_sha256"].as_str(),
+        Some(axon::cache::hash_string(&prompt).as_str())
+    );
+    project.expect_test(&["test", "--replay"], true, "2 examples passed");
+    project.expect_test(&["test", "--repair"], true, "expansion cache hit");
+    assert_eq!(fs::read_to_string(root.join("claude.log"))?, "call\ncall\ncall\n");
+    Ok(())
+}
+
+#[test]
+fn one_repair_cannot_hide_regressions_or_be_repeated_on_a_cache_hit() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "module m:
+  capability next:
+    input: Int x
+    output: Int
+    intent: increment by one
+    examples:
+      - next(0) -> 1
+      - next(1) -> 2";
+    for (initial, correction, expected) in [
+        ("1", "2", "next(0) -> 1, actual 2"),
+        ("1", "true", "type mismatch"),
+        ("true", "1", "next(1) -> 2, actual 1"),
+    ] {
+        let project = Project::new("main.intent");
+        project.write("main.intent", source);
+        project.script(
+            "claude",
+            r#"#!/bin/sh
+set -eu
+echo call >> claude.log
+case "$2" in
+  *"REPAIR capability 'next'"*) exec cat correction;;
+  *) exec cat initial;;
+esac
+"#,
+        );
+        for (path, body) in [("initial", initial), ("correction", correction)] {
+            project.write(path, &format!("function next(Int x) -> Int\n  returns {body}"));
+        }
+        project.expect_test(&["test", "--repair", "--trace", "repaired.toml"], false, expected);
+        project.expect_test(
+            &["test", "--repair", "--trace", "cached.toml"],
+            false,
+            "expansion cache hit",
+        );
+        project.expect_test(&["test", "--replay"], false, "no intact passing expansion");
+        let root = project.0.path();
+        assert_eq!(fs::read_to_string(root.join("claude.log"))?, "call\ncall\n");
+        for (path, calls) in [("repaired.toml", 2), ("cached.toml", 0)] {
+            let trace = fs::read_to_string(root.join(path))?.parse::<toml::Table>()?;
+            assert_eq!(trace["success"].as_bool(), Some(false));
+            assert_eq!(trace["candidate_calls"].as_integer(), Some(2));
+            assert_eq!(trace["attempts"].as_array().unwrap().len(), calls);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn example_feedback_excludes_filter_inputs_and_process_output() -> std::io::Result<()> {
+    let project = Project::new("main.intent");
+    project.write(
+        "main.intent",
+        "module m:
+  capability keep:
+    input: List<Int> xs
+    output: List<Int>
+    intent: preserve negative numbers
+    examples:
+      - keep([-2, 0]) -> [-2]",
+    );
+    project.write(
+        "examples.toml",
+        "[[filter]]\nfunction='keep'\npredicate='negative'\nseed=938471",
+    );
+    project.script(
+        "claude",
+        r#"#!/bin/sh
+set -eu
+echo call >> claude.log
+printf '%s' "$2" >prompt
+case "$2" in
+  *"REPAIR capability 'keep'"*) printf 'function keep(List<Int> xs) -> List<Int>\n  returns Cons(0 - 2, Nil)';;
+  *) printf 'function keep(List<Int> xs) -> List<Int>\n  returns Cons(873584, Nil)';;
+esac
+"#,
+    );
+    project.expect_test(&["test", "--repair"], false, "seed 938471");
+    let prompt = fs::read_to_string(project.0.path().join("prompt"))?;
+    assert!(prompt.contains("returned a different result. Expected keep([-2, 0]) -> [-2]"));
+    for private in ["938471", "873584", "examples.toml", "outside the predicate"] {
+        assert!(!prompt.contains(private));
+    }
+    assert_eq!(fs::read_to_string(project.0.path().join("claude.log"))?, "call\ncall\n");
+    Ok(())
+}
+
+#[test]
+fn deterministic_example_failures_do_not_call_a_provider() {
+    let project = Project::new("main.intent");
+    project.write(
+        "main.intent",
+        &format!("{}    examples:\n      - main(3) -> 7", math("factorial")),
+    );
+    project.expect_test(&["test", "--repair"], false, "actual 6");
+    assert_eq!(project.axon(&["test", "--repair", "--no-llm"]).status.code(), Some(2));
+    assert!(!project.exists("claude.log"));
 }

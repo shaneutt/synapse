@@ -152,7 +152,38 @@ still compiles a temporary binary and runs every example.
 | `--no-templates` | Bypass template matching |
 | `--model <id>` | Request a specific Claude model. Conflicts with `--no-llm` |
 | `--fresh` | Discard the checked expansion for this entry and generate again |
-| `--replay` | Load the last passing expansion without a model. Use alone |
+| `--repair` | Allow one correction for a failed inline example |
+| `--trace <path>` | Create a new TOML generation trace, even on failure |
+| `--replay` | Run the last passing expansion without generation options |
+
+#### Repair a generated capability
+
+```console
+axon test --fresh --repair --trace attempts.toml
+```
+
+Each candidate gets one correction across all model calls. An invalid
+response automatically uses it for compiler feedback. With `--repair`,
+an unused correction can instead go to a capability that fails an
+inline example. For a failing pipeline, Axon selects its first
+model-generated step. The prompt identifies the failed example and
+whether it produced a mismatch, crashed or timed out. Process output,
+environment values and `examples.toml` stay out of feedback.
+
+Axon keeps the other implementations, checks the complete replacement
+and reruns every example and property, including earlier passes.
+Template implementations never change. Transport failures, application
+cases and filter properties cannot trigger a repair. `--repair` conflicts
+with `--no-llm` and `--replay`.
+
+The checked expansion retains the call count and spent allowance.
+Running `axon test --repair` again on a cache hit uses no extra calls,
+even if the correction was invalid. For separate first and final
+measurements, run `axon test --fresh` first, save the checked record,
+then use `axon test --repair` with the same inputs and model. Give
+each run its own `--trace` file to identify compiler corrections and
+count new calls. An initial compiler failure is visible in the trace
+even when the correction passes.
 
 #### Replay a passing expansion
 
@@ -276,9 +307,13 @@ Set `MODEL_ID` to the model identifier you want to evaluate. Without
 disabled, a capability fails without calling Claude. Pipeline wiring
 always uses the compiler.
 
-The trace records the enabled routes and whether expansion succeeded.
+The trace records the enabled routes and whether the command succeeded.
+`candidate_calls` counts all provider invocations for the candidate,
+including any saved history. `axon test --trace` uses the same format.
 Each `[[attempts]]` table describes one selected template or provider
-call in order, including invalid responses and transport failures.
+call during this invocation, including invalid responses and transport
+failures. A correction includes `repair = "compiler"` or
+`repair = "example"`.
 It identifies the declaration, target kind, attempt number, route,
 version, elapsed microseconds and outcome. An `accepted` fragment can
 still fail when combined with other fragments.

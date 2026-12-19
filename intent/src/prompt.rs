@@ -2,14 +2,17 @@ use std::{collections::HashMap, fmt::Write as _};
 
 use cortex::module::{ModuleApi, ModuleMap};
 
-use crate::ast::{Application, Capability, CapabilityKind, Pipeline, Property};
+use crate::{
+    ast::{Application, Capability, CapabilityKind, Pipeline, Property},
+    provider::Target,
+};
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
 /// Revision of the generation prompts, including embedded language guidance.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The Synapse language reference, compiled in from `docs/language.md`.
 const LANGUAGE_SPEC: &str = include_str!("../../docs/language.md");
@@ -32,6 +35,20 @@ CRITICAL TYPE RULES:
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+/// Keep the original signatures, examples and constraints on the repair call.
+pub(crate) fn append_repair(prompt: &mut String, target: Target, name: &str, diagnostic: &str) {
+    let declaration = match target {
+        Target::Application => "application",
+        Target::Capability => "capability",
+        Target::Module => "module",
+    };
+    write!(
+        prompt,
+        "\n\nREPAIR {declaration} '{name}'\n{diagnostic}\nReturn the complete corrected Synapse source only."
+    )
+    .expect("write to string");
+}
 
 /// Builds a prompt for the provider to expand a single [`Capability`]
 /// into valid Synapse code. Includes the full language specification.

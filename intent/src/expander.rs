@@ -11,10 +11,10 @@ use cortex::{
 };
 
 use crate::{
-    ast::{Capability, CapabilityKind, IntentProgram, Pipeline},
+    ast::{Capability, CapabilityKind, Example, IntentProgram, Module, Pipeline},
     error::IntentError,
     llm::{self, ExpandedApplication},
-    provider::{Attempt, Claude, Generation, Outcome, Route, Target, digest, elapsed_us},
+    provider::{Attempt, Candidate, Claude, Generation, Outcome, Route, Target, digest, elapsed_us},
     templates, validator,
 };
 
@@ -180,6 +180,7 @@ pub fn expand_with(
     apis: &ModuleMap,
     generation: &mut Generation<'_>,
 ) -> Result<(ExpandedApplication, TypedProgram), IntentError> {
+    generation.candidate = Candidate::default();
     validator::validate_for_expansion(program)?;
     if let Some(app) = program.applications.first() {
         if generation.provider.is_none() {
@@ -190,21 +191,149 @@ pub fn expand_with(
         return expand_application_with_modules(app, apis, generation);
     }
 
-    let reserved = declaration_names(program)?;
+    expand_modules(&program.modules, apis, generation, None)
+}
+
+/// The only runtime information that may accompany an inline example.
+/// Raw standard streams and process diagnostics stay with the test runner.
+#[derive(Clone, Copy, Debug)]
+pub enum ExampleFailure {
+    /// The returned value differed from the expected literal.
+    Mismatch,
+    /// The process failed before returning a value.
+    Crash,
+    /// The example exceeded its execution budget.
+    Timeout,
+}
+
+impl ExampleFailure {
+    /// No process output or project cases are available to the provider.
+    fn diagnostic(self, case: &Example) -> String {
+        let reason = match self {
+            Self::Mismatch => "returned a different result",
+            Self::Crash => "crashed",
+            Self::Timeout => "timed out",
+        };
+        format!("Visible example at {} {reason}. Expected {case}", case.span)
+    }
+}
+
+/// Repair the first failing inline example that uses a generated capability.
+/// For pipelines, choose the first generated step in execution order.
+/// Returns `None` when disabled, exhausted or no such example exists.
+/// Callers must test the complete replacement program again.
+///
+/// ```
+/// # use cortex::module::ModuleMap;
+/// # use intent::{expander::{ExampleFailure, expand_with, repair_example}, lexer::lex,
+/// #     parser::parse, provider::{Fixture, Generation}};
+/// let source = "module m:\n  capability f:\n    output: Int\n    intent: one\n    examples:\n      - f() -> 1";
+/// let program = parse(&lex(source)?)?;
+/// let apis = ModuleMap::new();
+/// let mut fixture = Fixture::new(["function f() -> Int\n  returns 0", "function f() -> Int\n  returns 1"]);
+/// let mut generation = Generation::new(false, Some(&mut fixture)).with_example_repair();
+/// expand_with(&program, &apis, &mut generation)?;
+/// let case = &program.modules[0].capabilities[0].examples[0];
+/// let failures = [(case, ExampleFailure::Mismatch)];
+/// let (fixed, _) = repair_example(&program.modules, &apis, &mut generation, &failures)?.unwrap();
+/// assert!(fixed.main_synapse.contains("returns 1"));
+/// assert_eq!(generation.candidate.calls(), 2);
+/// # Ok::<(), intent::error::IntentError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an error if the correction fails generation or compilation.
+pub fn repair_example(
+    modules: &[Module],
+    apis: &ModuleMap,
+    generation: &mut Generation<'_>,
+    failures: &[(&Example, ExampleFailure)],
+) -> Result<Option<(ExpandedApplication, TypedProgram)>, IntentError> {
+    let generated = &generation.candidate.fragments;
+    if !generation.repair_examples
+        || generation.provider.is_none()
+        || generation.candidate.repair.is_some()
+        || generated.is_empty()
+    {
+        return Ok(None);
+    }
+    for &(case, failure) in failures {
+        let target = modules.iter().find_map(|module| {
+            if generated.contains_key(&case.name)
+                && module
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap.name == case.name && cap.examples.contains(case))
+            {
+                return Some(&case.name);
+            }
+            module
+                .pipelines
+                .iter()
+                .find(|pipe| pipe.name == case.name && pipe.examples.contains(case))?
+                .steps
+                .iter()
+                .map(|step| &step.capability)
+                .find(|name| generated.contains_key(*name))
+        });
+        if let Some(target) = target {
+            let result = expand_modules(modules, apis, generation, Some((target, case, failure)));
+            generation.candidate.fragments.clear();
+            return result.map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// On repair, rebuild the same module graph with just one replacement.
+/// Preserve every other model response including its imports and helpers.
+fn expand_modules(
+    modules: &[Module],
+    apis: &ModuleMap,
+    generation: &mut Generation<'_>,
+    repair: Option<(&str, &Example, ExampleFailure)>,
+) -> Result<(ExpandedApplication, TypedProgram), IntentError> {
+    let has_examples = modules.iter().any(|module| {
+        module.capabilities.iter().any(|cap| !cap.examples.is_empty())
+            || module.pipelines.iter().any(|pipe| !pipe.examples.is_empty())
+    });
+    let reserved = declaration_names(modules)?;
     let mut output = String::new();
     let mut imports = Vec::new();
-    for module in &program.modules {
+    for module in modules {
         for cap in &module.capabilities {
-            if let Some(code) = select_template(cap, &reserved, generation) {
+            if let Some((target, ..)) = repair {
+                if cap.name != target {
+                    if let Some(code) = generation.candidate.fragments.get(&cap.name) {
+                        let typed = cortex::compile_check_with_modules(code, apis)
+                            .map_err(|e| IntentError::CompilationFailed { message: e.to_string() })?;
+                        append_fragment(&mut output, &mut imports, code, typed);
+                    } else {
+                        let (_, code) = templates::expand_with_names(cap, &reserved).ok_or_else(|| {
+                            IntentError::CompilationFailed {
+                                message: format!("missing fragment for '{}'", cap.name),
+                            }
+                        })?;
+                        output.push_str(&code);
+                    }
+                    continue;
+                }
+            } else if let Some(code) = select_template(cap, &reserved, generation) {
                 output.push_str(&code);
-            } else if generation.provider.is_some() {
-                let (code, typed) = llm::generate_capability(cap, &module.pipelines, apis, generation)?;
-                append_fragment(&mut output, &mut imports, &code, typed);
-            } else {
+                continue;
+            }
+            if generation.provider.is_none() {
                 return Err(IntentError::NoTemplateMatch {
                     name: cap.name.clone(),
                     intent: cap.intent.clone(),
                 });
+            }
+            let diagnostic = repair.map(|(_, case, failure)| failure.diagnostic(case));
+            let (code, typed) = llm::generate_capability(cap, &module.pipelines, apis, diagnostic, generation)?;
+            append_fragment(&mut output, &mut imports, &code, typed);
+            if has_examples && generation.candidate.repair.is_none() {
+                generation.candidate.fragments.insert(cap.name.clone(), code);
             }
         }
         for pipe in &module.pipelines {
@@ -254,6 +383,7 @@ fn select_template(cap: &Capability, reserved: &HashSet<&str>, generation: &mut 
             input_sha256: digest(request.as_bytes()),
             outcome: Outcome::Accepted,
             output_sha256: Some(digest(code.as_bytes())),
+            repair: None,
             route: Route::Template {
                 template,
                 template_version: templates::VERSION,
@@ -284,7 +414,7 @@ fn select_template(cap: &Capability, reserved: &HashSet<&str>, generation: &mut 
 /// Returns an error if the expanded names overlap, a signature is invalid
 /// or a required function is missing.
 pub fn validate_module_output(program: &IntentProgram, typed: &TypedProgram) -> Result<(), IntentError> {
-    declaration_names(program)?;
+    declaration_names(&program.modules)?;
     for module in &program.modules {
         for cap in &module.capabilities {
             let params = cap.inputs.iter().map(|p| (p.ty.as_str(), p.name.as_str()));
@@ -305,9 +435,9 @@ pub fn validate_module_output(program: &IntentProgram, typed: &TypedProgram) -> 
 }
 
 /// Reserves user declarations in the single namespace emitted for all Intent modules.
-fn declaration_names(program: &IntentProgram) -> Result<HashSet<&str>, IntentError> {
+fn declaration_names(modules: &[Module]) -> Result<HashSet<&str>, IntentError> {
     let mut names = HashSet::new();
-    for module in &program.modules {
+    for module in modules {
         for name in module
             .capabilities
             .iter()
@@ -412,6 +542,45 @@ mod tests {
     use crate::{lexer::lex, parser::parse};
 
     #[test]
+    fn only_inline_failures_can_request_a_replacement_and_helpers_are_rechecked() -> Result<(), IntentError> {
+        use crate::provider::Fixture;
+
+        let source = "module math:
+  capability f:
+    output: Int
+    intent: return one
+    examples:
+      - f() -> 1
+  capability fact:
+    input: Int n
+    output: Int
+    intent: factorial";
+        let program = parse(&lex(source)?)?;
+        let modules = &program.modules;
+        let apis = ModuleMap::new();
+        let mut fixture = Fixture::new([
+            "function f() -> Int\n  returns 0",
+            "function f() -> Int\n  returns 1\nfunction fact(Int n) -> Int\n  returns 0",
+        ]);
+        let mut generation = Generation::new(true, Some(&mut fixture)).with_example_repair();
+        expand_with(&program, &apis, &mut generation)?;
+        let inline = &modules[0].capabilities[0].examples[0];
+        let mut hidden = inline.clone();
+        hidden.expected = crate::ast::Literal::Int(77);
+        let private = [(&hidden, ExampleFailure::Mismatch)];
+        assert_eq!(repair_example(modules, &apis, &mut generation, &private)?, None);
+        assert_eq!(generation.candidate.calls(), 1);
+        let visible = [(inline, ExampleFailure::Mismatch)];
+        let repaired = repair_example(modules, &apis, &mut generation, &visible);
+        assert!(
+            matches!(repaired, Err(IntentError::CompilationFailed { message }) if message.contains("duplicate function 'fact'"))
+        );
+        assert_eq!(repair_example(modules, &apis, &mut generation, &visible)?, None);
+        assert_eq!(generation.candidate.calls(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn expand_factorial() {
         let synapse = expand_intent(
             "module m:\n  capability factorial:\n    input: Int n\n    output: Int\n    intent: compute factorial using recursion\n",
@@ -495,7 +664,7 @@ mod tests {
         let program = IntentProgram {
             applications: vec![],
             types: vec![],
-            modules: vec![crate::ast::Module {
+            modules: vec![Module {
                 name: "m".to_owned(),
                 capabilities: vec![Capability {
                     examples: vec![],
@@ -549,7 +718,7 @@ module math:
         let program = IntentProgram {
             applications: vec![],
             types: vec![],
-            modules: vec![crate::ast::Module {
+            modules: vec![Module {
                 name: "m".to_owned(),
                 capabilities: vec![Capability {
                     examples: vec![],

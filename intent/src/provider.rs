@@ -1,6 +1,10 @@
-use std::{collections::VecDeque, process::Command, time::Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    process::Command,
+    time::Instant,
+};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::IntentError;
@@ -152,12 +156,46 @@ impl Provider for Fixture {
 // Evaluation
 // ---------------------------------------------------------------------------
 
+/// Why a declaration needed the program's one extra call.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Repair {
+    /// Invalid generated source or a declaration mismatch.
+    Compiler,
+    /// A failed inline example.
+    Example,
+}
+
+/// Generation history for one candidate, including any cached calls.
+/// Store it only with its matching checked expansion. It can contain
+/// generated source for capabilities that are still eligible for repair.
+#[derive(Default, Deserialize, Serialize)]
+pub struct Candidate {
+    /// Actual calls across all declarations, including transport failures.
+    pub(crate) calls: usize,
+    /// Preserve each generated fragment's imports and private helpers.
+    pub(crate) fragments: BTreeMap<String, String>,
+    /// A spent allowance stays spent when this candidate is reused.
+    pub(crate) repair: Option<Repair>,
+}
+
+impl Candidate {
+    /// Total provider calls for this candidate. Traces only include new calls.
+    pub fn calls(&self) -> usize {
+        self.calls
+    }
+}
+
 /// Routing and optional recording shared across one expansion. Set
 /// `provider` to `None` to prevent all model calls.
 #[non_exhaustive]
 pub struct Generation<'run> {
+    /// Current program's history. A fresh expansion starts a new candidate.
+    pub candidate: Candidate,
     /// Source of model responses.
     pub provider: Option<&'run mut dyn Provider>,
+    /// Allow a failing inline example to spend any remaining repair allowance.
+    pub repair_examples: bool,
     /// Whether compatible capabilities can use templates.
     pub templates: bool,
     /// Ordered record of selected templates and provider calls.
@@ -168,10 +206,28 @@ impl<'run> Generation<'run> {
     /// Choose templates and generation independently.
     pub fn new(templates: bool, provider: Option<&'run mut dyn Provider>) -> Self {
         Self {
+            candidate: Candidate::default(),
             provider,
+            repair_examples: false,
             templates,
             trace: None,
         }
+    }
+
+    /// Allow repair from visible examples when testing a generated module.
+    /// Static expansion still only repairs invalid provider responses.
+    ///
+    /// ```
+    /// # use intent::provider::{Fixture, Generation};
+    /// let mut fixture = Fixture::new(["answer"]);
+    /// let generation = Generation::new(false, Some(&mut fixture)).with_example_repair();
+    /// assert!(generation.repair_examples);
+    /// assert_eq!(generation.candidate.calls(), 0);
+    /// ```
+    #[must_use]
+    pub fn with_example_repair(mut self) -> Self {
+        self.repair_examples = true;
+        self
     }
 
     /// Append attempts to the caller's trace, including failed calls.
@@ -199,6 +255,8 @@ pub struct Attempt {
     pub outcome: Outcome,
     /// Digest of the emitted template or raw response. Absent on transport errors.
     pub output_sha256: Option<String>,
+    /// Feedback used for a repair call. Absent on initial generation.
+    pub repair: Option<Repair>,
     /// Selected implementation.
     #[serde(flatten)]
     pub route: Route,

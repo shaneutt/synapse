@@ -29,7 +29,9 @@ struct Trace {
     use_llm: bool,
     /// Whether the complete expansion passed its checks.
     success: bool,
-    /// Chronological attempts, including retries.
+    /// Total provider calls for the candidate, including cached history.
+    candidate_calls: usize,
+    /// Chronological attempts in this invocation, including repairs.
     attempts: Vec<Attempt>,
 }
 
@@ -65,6 +67,12 @@ enum Cmd {
         /// Always generate a new candidate.
         #[arg(long)]
         fresh: bool,
+        /// Allow a failed inline example to use the program's one repair.
+        #[arg(long, conflicts_with_all = ["no_llm", "replay"])]
+        repair: bool,
+        /// Write generation attempts to a new TOML file, even on failure.
+        #[arg(long)]
+        trace: Option<PathBuf>,
         /// Recheck and run the last passing expansion without generating code.
         #[arg(long, conflicts_with_all = ["fresh", "model", "no_llm", "no_templates"])]
         replay: bool,
@@ -141,6 +149,8 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             model,
             no_templates,
             fresh,
+            repair,
+            trace,
             replay,
         } => {
             let dir = std::env::current_dir()?;
@@ -152,9 +162,11 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 build::TestMode::Cached
             };
-            let mut provider = Claude { model };
-            let mut generation = Generation::new(!no_templates, (!no_llm && !replay).then_some(&mut provider));
-            let count = build::test_with(&dir, &config, &mut generation, mode)?;
+            let provider = (!no_llm && !replay).then_some(Claude { model });
+            let count = traced(trace, !no_templates && !replay, provider, |generation| {
+                generation.repair_examples = repair;
+                build::test_with(&dir, &config, generation, mode)
+            })?;
             let suffix = if count == 1 { "" } else { "s" };
             eprintln!("{count} example{suffix} passed");
             Ok(())
@@ -166,24 +178,11 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             no_templates,
             trace,
         } => {
-            let output = trace.map(File::create_new).transpose()?;
-            let mut provider = Claude { model };
-            let mut generation = Generation::new(!no_templates, (!no_llm).then_some(&mut provider));
-            let mut attempts = Vec::new();
-            if output.is_some() {
-                generation = generation.with_trace(&mut attempts);
-            }
-            let result = build::expand_intent_file_with(&file, &mut generation);
-            if let Some(mut output) = output {
-                let trace = Trace {
-                    templates: !no_templates,
-                    use_llm: !no_llm,
-                    success: result.is_ok(),
-                    attempts,
-                };
-                output.write_all(toml::to_string(&trace)?.as_bytes())?;
-            }
-            print!("{}", result?.main_synapse);
+            let provider = (!no_llm).then_some(Claude { model });
+            let expanded = traced(trace, !no_templates, provider, |generation| {
+                build::expand_intent_file_with(&file, generation)
+            })?;
+            print!("{}", expanded.main_synapse);
             Ok(())
         },
         Cmd::New { name } => {
@@ -201,6 +200,36 @@ fn run(cmd: Cmd) -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(status.code().unwrap_or(1));
         },
     }
+}
+
+/// Reserve the trace before generation and keep unsuccessful calls visible.
+fn traced<T>(
+    path: Option<PathBuf>,
+    templates: bool,
+    mut provider: Option<Claude>,
+    run: impl FnOnce(&mut Generation<'_>) -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let output = path.map(File::create_new).transpose()?;
+    let mut attempts = Vec::new();
+    let mut generation = match &mut provider {
+        Some(provider) => Generation::new(templates, Some(provider)),
+        None => Generation::new(templates, None),
+    };
+    if output.is_some() {
+        generation = generation.with_trace(&mut attempts);
+    }
+    let result = run(&mut generation);
+    if let Some(mut output) = output {
+        let trace = Trace {
+            templates,
+            use_llm: generation.provider.is_some(),
+            success: result.is_ok(),
+            candidate_calls: generation.candidate.calls(),
+            attempts,
+        };
+        output.write_all(toml::to_string(&trace)?.as_bytes())?;
+    }
+    result
 }
 
 #[cfg(test)]
