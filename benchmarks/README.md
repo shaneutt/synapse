@@ -110,3 +110,9 @@ pilot adjustment, review the protocol and regenerate the manifest explicitly
 with `python3 -B -m benchmarks.protocol --write`. Recheck the diff and rerun
 all controls before measurement. Never overwrite the freeze associated with
 a measured run or combine results across revisions.
+
+## Execute the schedule
+
+See [Running the comparison](running.md) for the Linux sandbox, offline
+controls, explicit live opt-in, required pilot, resumable logs and replay.
+[Provider configuration](providers.md) covers adapter inputs and usage.
