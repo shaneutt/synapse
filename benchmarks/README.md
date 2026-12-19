@@ -173,3 +173,8 @@ scheduled runs once. Use this as a starting point for investigation. A
 mismatch alone cannot distinguish logic errors from ambiguous requirements.
 Controls, pilots and incomplete comparisons make no recommendation about
 models or failure priorities.
+
+## Compare a local model
+
+Use [the offline local provider](local.md) to measure a supplied GGUF
+on the same schedule and compare the hosted model's preferred path.
