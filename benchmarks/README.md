@@ -116,3 +116,60 @@ a measured run or combine results across revisions.
 See [Running the comparison](running.md) for the Linux sandbox, offline
 controls, explicit live opt-in, required pilot, resumable logs and replay.
 [Provider configuration](providers.md) covers adapter inputs and usage.
+
+## Analyze one complete log
+
+Run [the analyzer](analyze.py) from the repository root. Keep reports
+beside the raw log and its artifacts in the private results directory.
+
+```console
+python3 -B -m unittest benchmarks.test_analyze
+study=~/synapse-study
+python3 -B -m benchmarks.analyze "$study/results.json" > "$study/decision.md"
+python3 -B -m benchmarks.analyze "$study/results.json" --json > "$study/analysis.json"
+```
+
+The Markdown note covers each family and the full suite. The JSON adds
+per-task results, first and final failure counts, provenance and the
+decision policy. The analyzer checks the frozen schedule through
+`runner.load_results` and never executes candidates or contacts a provider.
+Keep the original logs from a trusted runner. The checks establish internal
+consistency and cannot authenticate a log's origin.
+
+Each task contributes its proportion correct over all three repetitions.
+For each pair, subtract the second path from the first within a task.
+Resample whole clusters with replacement, retaining every task in each
+drawn cluster. Average the paired differences over the sampled tasks.
+The interval endpoints are the nearest sample quantiles at the two tails.
+A single cluster has no interval. Use family results to guide further
+investigation. The intervals are pointwise and comparisons can overlap.
+
+Cost per correct divides total cost by final passes. Latency averages all
+runs through scoring. D includes C repeats only with verified matching
+traces. Any unverified route omits D for the affected comparison scope.
+Reused runs count toward D's estimates and incur no additional spend.
+A mixed task has both passes and failures on fresh repeats. An edit
+regresses when the original passed and the edit failed on the same
+repeat number. Replay matches include reproducible failures.
+
+Only held-out measurements with complete accounting, routes and defined
+ratios can suggest an overall path. The three primary comparisons above
+use the frozen criteria. The following interpretation also checks C and D
+against direct Rust and D against B to avoid crediting a path solely for
+recovering from a weaker intermediate step.
+
+- Prefer D if D over C and D over A qualify and the template gain supplies
+  more than half of the total D gain over A.
+- Otherwise prefer C if C over B and C over A qualify.
+- Prefer B if B over A qualifies and both C and D have upper interval
+  endpoints below the worthwhile gain over B.
+- Keep A if each alternative's upper endpoint against A is nonpositive,
+  A costs less per correct than each and A stays within the latency cap.
+- Defer when none applies. Add fresh tasks where uncertainty remains.
+
+For eligible comparisons, the next failure category is the most frequent
+final reason on the preferred path. When no path qualifies, count all
+scheduled runs once. Use this as a starting point for investigation. A
+mismatch alone cannot distinguish logic errors from ambiguous requirements.
+Controls, pilots and incomplete comparisons make no recommendation about
+models or failure priorities.
