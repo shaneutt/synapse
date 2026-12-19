@@ -1,0 +1,14 @@
+# Per candidate, across all declarations and one repair.
+max_calls = 3
+max_input_tokens = 65536
+max_output_tokens = 8192
+timeout_seconds = 180
+case_seconds = 5
+
+# Paired comparisons. See README.md for denominators and unknowns.
+minimum_gain = 0.05
+max_cost_ratio = 1.20
+max_latency_ratio = 1.25
+confidence = 0.95
+bootstrap_samples = 10000
+seed = 1701
